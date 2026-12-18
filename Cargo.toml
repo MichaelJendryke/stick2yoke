@@ -1,0 +1,21 @@
+[package]
+name = "stick2yoke"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "The left stick of a PS5 controller sets the turning speed of the yoke in MSFS 2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+# 0.35 is the newest eframe that builds with Rust 1.94. Later versions need 1.95.
+eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+hidapi = { version = "2.6", default-features = false, features = ["windows-native", "linux-native-basic-udev"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+libloading = "0.9"
+
+[profile.release]
+strip = true

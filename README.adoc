@@ -1,0 +1,81 @@
+= stick2yoke
+
+The left stick of a PS5 controller sets the turning *speed* of the yoke in
+Microsoft Flight Simulator 2024, instead of its position.
+
+* A small push turns the yoke slowly, a full push turns it fast.
+* Letting go leaves the yoke where it is.
+* Pressing the stick down puts roll and pitch back to neutral.
+* Works for roll (left/right) and pitch (forward/back).
+
+It is a small Windows program that runs next to the sim. It changes nothing inside
+the sim or the aircraft. It feeds the sim's two regular axis inputs for ailerons and
+elevator, so it works with every airplane that listens to those.
+
+== Set up, once
+
+. Copy `stick2yoke.exe` to the PC the sim runs on.
+. Install the sim's free developer kit. In MSFS 2024: Settings, General, Developers,
+  switch Developer Mode on. Then in the bar at the top: Help, SDK Installer (Core).
+  Run the installer it downloads. +
+  The kit contains the file `SimConnect.dll`, which the program needs to reach the
+  sim. The program finds it in the kit's folder. Copying it next to
+  `stick2yoke.exe` works as well.
+. In the MSFS control settings, remove the two assignments of the left stick (roll
+  and pitch). Otherwise the sim and the program both move the yoke. If pressing the
+  left stick has an assignment in the sim, remove that too.
+
+== Use
+
+Start `stick2yoke.exe`, then fly. The window shows:
+
+image::docs/window.png[The stick2yoke window,500]
+
+Controller, Simulator:: whether each one is connected, and if not, why.
+Speed at full stick:: how fast the yoke turns with the stick fully pushed.
+  100 % per second takes the yoke from neutral to its stop in one second.
+Reverse:: tick it if an axis moves the wrong way.
+Turning now:: a live bar of the current turning speed.
+Dead zone:: how much of the stick travel around rest is ignored. Raise it if the
+  yoke creeps with the stick at rest.
+Yoke position:: where the program holds the yoke.
+
+The settings are remembered. If no window appears, look for
+`stick2yoke-error.txt` next to the program.
+
+The program starts with the yoke at neutral and sends nothing to the sim until the
+stick is moved or pressed.
+
+== Build
+
+On Linux, with `nix` installed:
+
+----
+rustup target add x86_64-pc-windows-gnu
+----
+
+----
+./build-windows.sh
+----
+
+The result is `dist/stick2yoke.exe`.
+
+Tests and a Linux build of the window (controller works, no sim link):
+
+----
+cargo test
+----
+
+----
+cargo run
+----
+
+== Not tested against the sim yet
+
+The program was built on Linux, where the sim does not run. The maths, the decoding
+of the controller's reports and the loop are covered by tests. Starting on Windows,
+reading the real controller and the sim accepting the values are not.
+
+The sim's documentation does not say which sign means left or nose-up for the two
+axis inputs. The default follows the documented position values. If an axis is
+mirrored, tick Reverse.
