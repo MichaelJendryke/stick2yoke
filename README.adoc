@@ -70,12 +70,14 @@ cargo test
 cargo run
 ----
 
-== Not tested against the sim yet
+== Notes
 
-The program was built on Linux, where the sim does not run. The maths, the decoding
-of the controller's reports and the loop are covered by tests. Starting on Windows,
-reading the real controller and the sim accepting the values are not.
+The program is built on Linux for Windows and has been flown with MSFS 2024 on a PC
+with a PS5 controller. The maths, the decoding of the controller's reports and the
+loop are covered by tests.
 
 The sim's documentation does not say which sign means left or nose-up for the two
 axis inputs. The default follows the documented position values. If an axis is
 mirrored, tick Reverse.
+
+`SimConnect.dll` is not part of this repository. It comes with the sim's developer kit.

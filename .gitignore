@@ -1,2 +1,35 @@
-target/
-dist/
+# Rust build output
+/target/
+**/*.rs.bk
+
+# The Windows program built by build-windows.sh
+/dist/
+
+# No program or library files in the repository. SimConnect.dll in particular
+# belongs to the sim's developer kit and must not be committed.
+*.exe
+*.dll
+*.pdb
+
+# Written next to the program when it cannot start
+stick2yoke-error.txt
+
+# Secrets
+.env
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Claude Code settings of this machine
+.claude/settings.local.json
+
+# graphify knowledge graph: derived data
+graphify-out/
