@@ -5,8 +5,8 @@
 //! to bring what the cursor moved to into the middle.
 //!
 //! This rests on the sim's camera interface for add-ons, which its makers mark as
-//! beta. The part is off until its box is ticked and the controller's touchpad is
-//! pressed, and it never touches the yoke part.
+//! beta. The part is off until its box is ticked and the mouse wheel is clicked in
+//! the sim's window, and it never touches the yoke part.
 //!
 //! Directions here: `right` is degrees to the right of straight ahead, `up` is degrees
 //! above it, both relative to the aircraft.
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::control::Simulator;
-use crate::mouse::Pointer;
+use crate::mouse::{Pointer, SimWindow};
 
 /// Size of the block of camera settings the sim takes (`SIMCONNECT_DATA_CAMERA`).
 pub const CAMERA_BLOCK_SIZE: usize = 84;
@@ -361,7 +361,7 @@ pub enum LookStatus {
     /// The box is not ticked.
     #[default]
     Off,
-    /// Ticked, waiting for the touchpad press.
+    /// Ticked, waiting for the click of the mouse wheel.
     Ready,
     /// The camera is asked for and not handed over yet.
     Starting,
@@ -374,11 +374,11 @@ pub enum LookStatus {
     Impossible(String),
 }
 
-/// The mouse part: switched by the touchpad, it takes the sim's add-on camera, holds
-/// the cursor in the middle and turns the view to where the mouse moves.
+/// The mouse part: switched by a click of the mouse wheel, it takes the sim's add-on
+/// camera, holds the cursor in the middle and turns the view to where the mouse moves.
 #[derive(Debug, Default)]
 pub struct MouseLook {
-    /// When the touchpad switched the mode on. `None`: it is off.
+    /// When the wheel click switched the mode on. `None`: it is off.
     since: Option<Instant>,
     direction: ViewDirection,
     seat: Option<CameraSeat>,
@@ -386,30 +386,33 @@ pub struct MouseLook {
     cursor_centred: bool,
     /// What the sim's camera was last set to.
     placed: Option<[u8; CAMERA_BLOCK_SIZE]>,
-    touchpad_was_pressed: bool,
+    wheel_was_pressed: bool,
     /// Why the last try ended, shown until the next press.
     failure: Option<String>,
 }
 
 impl MouseLook {
-    /// One round. `touchpad_pressed` is the state of the touchpad button now; a new
-    /// press switches the mode.
+    /// One round. A new click of the mouse wheel in the sim's window switches the mode.
     pub fn round(
         &mut self,
         now: Instant,
         settings: &MouseLookSettings,
-        touchpad_pressed: bool,
         sim: &mut dyn Simulator,
         pointer: &mut dyn Pointer,
     ) -> LookStatus {
-        let pressed = touchpad_pressed && !self.touchpad_was_pressed;
-        self.touchpad_was_pressed = touchpad_pressed;
-
         if !settings.enabled {
             self.switch_off(sim);
             self.failure = None;
+            self.wheel_was_pressed = false;
             return LookStatus::Off;
         }
+        // A wheel click only counts while the sim's window is in front, so a click in
+        // another program does not switch the mode.
+        let window = pointer.sim_window_in_front();
+        let wheel_pressed = window.is_some() && pointer.wheel_pressed();
+        let pressed = wheel_pressed && !self.wheel_was_pressed;
+        self.wheel_was_pressed = wheel_pressed;
+
         if let CameraLink::Unavailable(reason) = sim.camera_link() {
             // The camera cannot be reached, so there is nothing to hand back.
             self.forget();
@@ -453,7 +456,7 @@ impl MouseLook {
             }
             CameraLink::Ours {
                 sim_controlled: false,
-            } => self.follow(now, since, settings, sim, pointer),
+            } => self.follow(now, settings, sim, pointer, window),
             CameraLink::Other => self.fail(sim, "another add-on has the camera"),
             CameraLink::SwitchedOff => self.fail(
                 sim,
@@ -470,19 +473,23 @@ impl MouseLook {
     fn follow(
         &mut self,
         now: Instant,
-        since: Instant,
         settings: &MouseLookSettings,
         sim: &mut dyn Simulator,
         pointer: &mut dyn Pointer,
+        window: Option<SimWindow>,
     ) -> LookStatus {
-        let Some(window) = pointer.sim_window_in_front() else {
+        let Some(window) = window else {
             self.pause();
             return LookStatus::PausedWindow;
         };
+        // How long the mode has been switched on.
+        let waited = self
+            .since
+            .map_or(Duration::MAX, |since| now.saturating_duration_since(since));
         let seat = match (self.seat, sim.camera_seat()) {
             (Some(seat), _) => seat,
             (None, Some(seat)) => *self.seat.insert(seat),
-            (None, None) if now.saturating_duration_since(since) < SEAT_WAIT => {
+            (None, None) if waited < SEAT_WAIT => {
                 return LookStatus::Starting;
             }
             (None, None) => *self.seat.insert(CameraSeat::AT_EYE_POINT),
@@ -546,7 +553,6 @@ impl MouseLook {
 mod tests {
     use super::*;
     use crate::control::Simulator;
-    use crate::mouse::SimWindow;
     use crate::rate::SimAxes;
     use crate::simlink::{SimLinkError, SimReadings, SimState};
 
@@ -817,6 +823,7 @@ mod tests {
         window: Option<SimWindow>,
         cursor: (i32, i32),
         moves: Vec<(i32, i32)>,
+        wheel: bool,
     }
 
     impl FakePointer {
@@ -825,7 +832,14 @@ mod tests {
                 window: SimWindow::new((960, 540), 1920),
                 cursor: (300, 200),
                 moves: Vec::new(),
+                wheel: false,
             }
+        }
+
+        /// The same pointer with the mouse wheel held down or let go.
+        fn pressing(&mut self, wheel: bool) -> &mut Self {
+            self.wheel = wheel;
+            self
         }
     }
 
@@ -842,6 +856,10 @@ mod tests {
             self.cursor = to;
             self.moves.push(to);
         }
+
+        fn wheel_pressed(&mut self) -> bool {
+            self.wheel
+        }
     }
 
     const OURS: CameraLink = CameraLink::Ours {
@@ -855,16 +873,16 @@ mod tests {
         }
     }
 
-    /// A mouse part that has been switched on with the touchpad, the camera handed
+    /// A mouse part that has been switched on with a wheel click, the camera handed
     /// over, and the cursor put in the middle.
     fn following() -> (MouseLook, FakeCamera, FakePointer, Instant) {
         let mut look = MouseLook::default();
         let mut sim = FakeCamera::with(CameraLink::Free);
         let mut pointer = FakePointer::with_sim_in_front();
         let now = Instant::now();
-        look.round(now, &ticked(), true, &mut sim, &mut pointer);
+        look.round(now, &ticked(), &mut sim, pointer.pressing(true));
         sim.link = OURS;
-        let status = look.round(now, &ticked(), true, &mut sim, &mut pointer);
+        let status = look.round(now, &ticked(), &mut sim, pointer.pressing(true));
         assert_eq!(status, LookStatus::Following);
         (look, sim, pointer, now)
     }
@@ -878,9 +896,8 @@ mod tests {
         let status = look.round(
             Instant::now(),
             &MouseLookSettings::default(),
-            true,
             &mut sim,
-            &mut pointer,
+            pointer.pressing(true),
         );
 
         assert_eq!(status, LookStatus::Off);
@@ -889,12 +906,12 @@ mod tests {
     }
 
     #[test]
-    fn ticked_it_waits_for_the_touchpad_and_leaves_the_cursor_alone() {
+    fn ticked_it_waits_for_the_wheel_click_and_leaves_the_cursor_alone() {
         let mut look = MouseLook::default();
         let mut sim = FakeCamera::with(CameraLink::Free);
         let mut pointer = FakePointer::with_sim_in_front();
 
-        let status = look.round(Instant::now(), &ticked(), false, &mut sim, &mut pointer);
+        let status = look.round(Instant::now(), &ticked(), &mut sim, pointer.pressing(false));
 
         assert_eq!(status, LookStatus::Ready);
         assert_eq!(sim.started, 0);
@@ -902,20 +919,45 @@ mod tests {
     }
 
     #[test]
-    fn a_touchpad_press_asks_for_the_camera_once() {
+    fn a_wheel_click_asks_for_the_camera_once() {
         let mut look = MouseLook::default();
         let mut sim = FakeCamera::with(CameraLink::Free);
         let mut pointer = FakePointer::with_sim_in_front();
         let now = Instant::now();
 
-        let pressed = look.round(now, &ticked(), true, &mut sim, &mut pointer);
+        let pressed = look.round(now, &ticked(), &mut sim, pointer.pressing(true));
         // Still held in the next rounds: not a new press.
-        let held = look.round(now, &ticked(), true, &mut sim, &mut pointer);
+        let held = look.round(now, &ticked(), &mut sim, pointer.pressing(true));
 
         assert_eq!(pressed, LookStatus::Starting);
         assert_eq!(held, LookStatus::Starting);
         assert_eq!(sim.started, 1);
         assert!(pointer.moves.is_empty());
+    }
+
+    #[test]
+    fn a_wheel_click_in_another_window_does_not_switch_the_mode() {
+        let mut look = MouseLook::default();
+        let mut sim = FakeCamera::with(CameraLink::Free);
+        let mut pointer = FakePointer::with_sim_in_front();
+        pointer.window = None;
+
+        let status = look.round(Instant::now(), &ticked(), &mut sim, pointer.pressing(true));
+
+        assert_eq!(status, LookStatus::Ready);
+        assert_eq!(sim.started, 0);
+    }
+
+    #[test]
+    fn a_wheel_click_in_another_window_does_not_switch_the_mode_off_either() {
+        let (mut look, mut sim, mut pointer, now) = following();
+        look.round(now, &ticked(), &mut sim, pointer.pressing(false));
+        pointer.window = None;
+
+        let status = look.round(now, &ticked(), &mut sim, pointer.pressing(true));
+
+        assert_eq!(status, LookStatus::PausedWindow);
+        assert_eq!(sim.stopped, 0);
     }
 
     #[test]
@@ -935,7 +977,7 @@ mod tests {
         let (mut look, mut sim, mut pointer, now) = following();
         pointer.cursor = (1060, 540);
 
-        let status = look.round(now, &ticked(), false, &mut sim, &mut pointer);
+        let status = look.round(now, &ticked(), &mut sim, pointer.pressing(false));
 
         assert_eq!(status, LookStatus::Following);
         assert_eq!(pointer.cursor, (960, 540));
@@ -949,7 +991,7 @@ mod tests {
         let (mut look, mut sim, mut pointer, now) = following();
 
         for _ in 0..50 {
-            look.round(now, &ticked(), false, &mut sim, &mut pointer);
+            look.round(now, &ticked(), &mut sim, pointer.pressing(false));
         }
 
         assert_eq!(sim.placed.len(), 1);
@@ -963,8 +1005,8 @@ mod tests {
         slow_pointer.cursor = (970, 540);
         fast_pointer.cursor = (1160, 540);
 
-        slow.round(now, &ticked(), false, &mut slow_sim, &mut slow_pointer);
-        fast.round(now, &ticked(), false, &mut fast_sim, &mut fast_pointer);
+        slow.round(now, &ticked(), &mut slow_sim, slow_pointer.pressing(false));
+        fast.round(now, &ticked(), &mut fast_sim, fast_pointer.pressing(false));
 
         let slow_x = number_at(&slow_sim.placed[1], 32);
         let fast_x = number_at(&fast_sim.placed[1], 32);
@@ -978,10 +1020,10 @@ mod tests {
         pointer.window = None;
         pointer.cursor = (100, 100);
 
-        let paused = look.round(now, &ticked(), false, &mut sim, &mut pointer);
+        let paused = look.round(now, &ticked(), &mut sim, pointer.pressing(false));
         let moves_while_paused = pointer.moves.len();
         pointer.window = SimWindow::new((960, 540), 1920);
-        let resumed = look.round(now, &ticked(), false, &mut sim, &mut pointer);
+        let resumed = look.round(now, &ticked(), &mut sim, pointer.pressing(false));
 
         assert_eq!(paused, LookStatus::PausedWindow);
         assert_eq!(moves_while_paused, 1);
@@ -1006,7 +1048,7 @@ mod tests {
         };
         pointer.cursor = (100, 100);
 
-        let status = look.round(now, &ticked(), false, &mut sim, &mut pointer);
+        let status = look.round(now, &ticked(), &mut sim, pointer.pressing(false));
 
         assert_eq!(status, LookStatus::PausedSim);
         assert_eq!(pointer.cursor, (100, 100));
@@ -1014,13 +1056,13 @@ mod tests {
     }
 
     #[test]
-    fn a_second_touchpad_press_hands_the_camera_back() {
+    fn a_second_wheel_click_hands_the_camera_back() {
         let (mut look, mut sim, mut pointer, now) = following();
-        look.round(now, &ticked(), false, &mut sim, &mut pointer);
+        look.round(now, &ticked(), &mut sim, pointer.pressing(false));
 
-        let status = look.round(now, &ticked(), true, &mut sim, &mut pointer);
+        let status = look.round(now, &ticked(), &mut sim, pointer.pressing(true));
         pointer.cursor = (400, 300);
-        look.round(now, &ticked(), true, &mut sim, &mut pointer);
+        look.round(now, &ticked(), &mut sim, pointer.pressing(true));
 
         assert_eq!(status, LookStatus::Ready);
         assert_eq!(sim.stopped, 1);
@@ -1034,9 +1076,8 @@ mod tests {
         let status = look.round(
             now,
             &MouseLookSettings::default(),
-            false,
             &mut sim,
-            &mut pointer,
+            pointer.pressing(false),
         );
 
         assert_eq!(status, LookStatus::Off);
@@ -1064,7 +1105,7 @@ mod tests {
         ));
         let mut pointer = FakePointer::with_sim_in_front();
 
-        let status = look.round(Instant::now(), &ticked(), true, &mut sim, &mut pointer);
+        let status = look.round(Instant::now(), &ticked(), &mut sim, pointer.pressing(true));
 
         assert_eq!(
             status,
@@ -1080,28 +1121,25 @@ mod tests {
         let mut sim = FakeCamera::with(CameraLink::Free);
         let mut pointer = FakePointer::with_sim_in_front();
         let start = Instant::now();
-        look.round(start, &ticked(), true, &mut sim, &mut pointer);
+        look.round(start, &ticked(), &mut sim, pointer.pressing(true));
 
         let waiting = look.round(
             start + Duration::from_secs(1),
             &ticked(),
-            false,
             &mut sim,
-            &mut pointer,
+            pointer.pressing(false),
         );
         let given_up = look.round(
             start + Duration::from_secs(4),
             &ticked(),
-            false,
             &mut sim,
-            &mut pointer,
+            pointer.pressing(false),
         );
         let afterwards = look.round(
             start + Duration::from_secs(5),
             &ticked(),
-            false,
             &mut sim,
-            &mut pointer,
+            pointer.pressing(false),
         );
 
         assert_eq!(waiting, LookStatus::Starting);
@@ -1118,10 +1156,10 @@ mod tests {
             let mut sim = FakeCamera::with(CameraLink::Free);
             let mut pointer = FakePointer::with_sim_in_front();
             let now = Instant::now();
-            look.round(now, &ticked(), true, &mut sim, &mut pointer);
+            look.round(now, &ticked(), &mut sim, pointer.pressing(true));
             sim.link = link;
 
-            let status = look.round(now, &ticked(), false, &mut sim, &mut pointer);
+            let status = look.round(now, &ticked(), &mut sim, pointer.pressing(false));
 
             assert!(matches!(status, LookStatus::Impossible(_)));
             assert_eq!(sim.stopped, 1);
@@ -1135,13 +1173,13 @@ mod tests {
         let mut sim = FakeCamera::with(CameraLink::Free);
         let mut pointer = FakePointer::with_sim_in_front();
         let now = Instant::now();
-        look.round(now, &ticked(), true, &mut sim, &mut pointer);
+        look.round(now, &ticked(), &mut sim, pointer.pressing(true));
         sim.link = CameraLink::Refused("the sim refused the camera (error 46)".to_owned());
 
-        let refused = look.round(now, &ticked(), false, &mut sim, &mut pointer);
+        let refused = look.round(now, &ticked(), &mut sim, pointer.pressing(false));
         // The sim link drops its refusal when asked again.
         sim.link = CameraLink::Free;
-        let again = look.round(now, &ticked(), true, &mut sim, &mut pointer);
+        let again = look.round(now, &ticked(), &mut sim, pointer.pressing(true));
 
         assert_eq!(
             refused,
@@ -1175,23 +1213,21 @@ mod tests {
         sim.seat = None;
         let mut pointer = FakePointer::with_sim_in_front();
         let start = Instant::now();
-        look.round(start, &ticked(), true, &mut sim, &mut pointer);
+        look.round(start, &ticked(), &mut sim, pointer.pressing(true));
         sim.link = OURS;
 
         let early = look.round(
             start + Duration::from_millis(100),
             &ticked(),
-            false,
             &mut sim,
-            &mut pointer,
+            pointer.pressing(false),
         );
         let moves_while_waiting = pointer.moves.len();
         let late = look.round(
             start + Duration::from_millis(600),
             &ticked(),
-            false,
             &mut sim,
-            &mut pointer,
+            pointer.pressing(false),
         );
 
         assert_eq!(early, LookStatus::Starting);
@@ -1208,10 +1244,10 @@ mod tests {
         sim.seat = Some(seat);
         let mut pointer = FakePointer::with_sim_in_front();
         let now = Instant::now();
-        look.round(now, &ticked(), true, &mut sim, &mut pointer);
+        look.round(now, &ticked(), &mut sim, pointer.pressing(true));
         sim.link = OURS;
 
-        look.round(now, &ticked(), false, &mut sim, &mut pointer);
+        look.round(now, &ticked(), &mut sim, pointer.pressing(false));
 
         assert_eq!(CameraSeat::from_block(&sim.placed[0]), Some(seat));
     }

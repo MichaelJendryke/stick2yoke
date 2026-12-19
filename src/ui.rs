@@ -43,11 +43,13 @@ pub struct App {
 }
 
 impl App {
-    /// Loads the settings of the last run, if any, and hands them to the loop.
+    /// Loads the settings of the last run, if any, brings them up to date if an
+    /// older version wrote them, and hands them to the loop.
     pub fn new(context: &eframe::CreationContext<'_>, shared: Arc<Shared>) -> Self {
         let settings = context
             .storage
             .and_then(|storage| eframe::get_value::<Settings>(storage, eframe::APP_KEY))
+            .map(Settings::brought_up_to_date)
             .unwrap_or_default();
         shared.set_settings(settings);
         Self { shared, settings }
@@ -210,7 +212,7 @@ fn autopilot_text(flight: Option<SimReadings>, standing_aside: bool) -> (String,
 fn look_text(look: &LookStatus) -> (String, Tone) {
     match look {
         LookStatus::Off => ("off".to_owned(), Tone::Plain),
-        LookStatus::Ready => ("ready, press the touchpad".to_owned(), Tone::Plain),
+        LookStatus::Ready => ("ready, click the mouse wheel".to_owned(), Tone::Plain),
         LookStatus::Starting => ("asking the sim for the camera".to_owned(), Tone::Plain),
         LookStatus::Following => ("following the mouse".to_owned(), Tone::Good),
         LookStatus::PausedWindow => (
@@ -343,7 +345,7 @@ fn mouse_controls(ui: &mut egui::Ui, mouse_look: &mut MouseLookSettings) {
         ui.label("Camera");
         ui.checkbox(
             &mut mouse_look.enabled,
-            "Follows the mouse (touchpad press switches)",
+            "Follows the mouse (wheel click switches)",
         );
         ui.end_row();
 
@@ -507,7 +509,7 @@ mod tests {
     #[test]
     fn every_state_of_the_mouse_part_has_its_own_text() {
         assert_eq!(look_text(&LookStatus::Off), ("off".to_owned(), Tone::Plain));
-        assert!(look_text(&LookStatus::Ready).0.contains("touchpad"));
+        assert!(look_text(&LookStatus::Ready).0.contains("mouse wheel"));
         assert_eq!(look_text(&LookStatus::Ready).1, Tone::Plain);
         assert_eq!(look_text(&LookStatus::Starting).1, Tone::Plain);
         assert_eq!(

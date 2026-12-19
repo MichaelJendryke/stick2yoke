@@ -24,8 +24,6 @@ const REPORT_BLUETOOTH_FULL: u8 = 0x31;
 const SHORT_REPORT_LENGTHS: [usize; 2] = [10, 78];
 /// Bit of the left stick press in its button byte.
 const STICK_PRESS_BIT: u8 = 0x40;
-/// Bit of the touchpad press. It sits in the byte after the stick press byte.
-const TOUCHPAD_PRESS_BIT: u8 = 0x02;
 
 /// How long to wait before looking for the controller again.
 const RETRY: Duration = Duration::from_secs(1);
@@ -73,24 +71,11 @@ pub struct Report {
     stick: Stick,
     kind: ReportKind,
     link: Link,
-    touchpad_pressed: bool,
 }
 
 impl Report {
     pub fn new(stick: Stick, kind: ReportKind, link: Link) -> Self {
-        Self {
-            stick,
-            kind,
-            link,
-            touchpad_pressed: false,
-        }
-    }
-
-    /// The same report with the touchpad pressed or not.
-    #[must_use]
-    pub fn with_touchpad(mut self, pressed: bool) -> Self {
-        self.touchpad_pressed = pressed;
-        self
+        Self { stick, kind, link }
     }
 
     pub fn stick(self) -> Stick {
@@ -103,11 +88,6 @@ impl Report {
 
     pub fn link(self) -> Link {
         self.link
-    }
-
-    /// Whether the touchpad is pressed down (clicked).
-    pub fn touchpad_pressed(self) -> bool {
-        self.touchpad_pressed
     }
 }
 
@@ -168,15 +148,13 @@ pub fn parse_report(data: &[u8]) -> Result<Report, ReportError> {
     let x = *data.get(layout.x).ok_or(too_short)?;
     let y = *data.get(layout.y).ok_or(too_short)?;
     let buttons = *data.get(layout.buttons).ok_or(too_short)?;
-    let more_buttons = *data.get(layout.buttons + 1).ok_or(too_short)?;
 
     let stick = Stick::new(
         Deflection::from_raw(x),
         Deflection::from_raw(y),
         buttons & STICK_PRESS_BIT != 0,
     );
-    Ok(Report::new(stick, layout.kind, layout.link)
-        .with_touchpad(more_buttons & TOUCHPAD_PRESS_BIT != 0))
+    Ok(Report::new(stick, layout.kind, layout.link))
 }
 
 /// The cable report that sets the rumble of both motors and nothing else.
@@ -521,34 +499,6 @@ mod tests {
         assert!(is_dualsense(0x054C, 0x0DF2));
         assert!(!is_dualsense(0x054C, 0x09CC));
         assert!(!is_dualsense(0x045E, 0x0CE6));
-    }
-
-    #[test]
-    fn decodes_the_touchpad_press_in_every_report_kind() {
-        let mut cable = raw(REPORT_STANDARD, 64, &CABLE_FULL);
-        cable[10] = TOUCHPAD_PRESS_BIT;
-        let mut bluetooth_full = raw(REPORT_BLUETOOTH_FULL, 78, &BLUETOOTH_FULL);
-        bluetooth_full[11] = TOUCHPAD_PRESS_BIT;
-        let mut bluetooth_short = raw(REPORT_STANDARD, 10, &BLUETOOTH_SHORT);
-        bluetooth_short[7] = TOUCHPAD_PRESS_BIT;
-
-        for data in [&cable, &bluetooth_full, &bluetooth_short] {
-            let report = parse_report(data).expect("a valid report");
-            assert!(report.touchpad_pressed());
-            assert!(!report.stick().pressed());
-        }
-    }
-
-    #[test]
-    fn other_buttons_are_not_a_touchpad_press() {
-        let mut data = raw(REPORT_STANDARD, 64, &CABLE_FULL);
-        data[9] = 0xFF;
-        data[10] = !TOUCHPAD_PRESS_BIT;
-
-        let report = parse_report(&data).expect("a 64 byte cable report is valid");
-
-        assert!(!report.touchpad_pressed());
-        assert!(report.stick().pressed());
     }
 
     #[test]

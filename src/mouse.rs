@@ -43,6 +43,9 @@ pub trait Pointer {
 
     /// Puts the cursor at a place on the screen.
     fn move_cursor(&mut self, to: (i32, i32));
+
+    /// Whether the mouse wheel is pressed down right now (the middle button).
+    fn wheel_pressed(&mut self) -> bool;
 }
 
 #[cfg(any(windows, test))]
@@ -60,6 +63,7 @@ pub use other::SystemPointer;
 mod windows {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowTextW, SetCursorPos,
     };
@@ -128,6 +132,12 @@ mod windows {
             // is, and the next round tries again.
             let _ = unsafe { SetCursorPos(to.0, to.1) };
         }
+
+        fn wheel_pressed(&mut self) -> bool {
+            // SAFETY: takes the number of a button and returns its state. A negative
+            // result means that the button is down right now.
+            unsafe { GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0 }
+        }
     }
 }
 
@@ -136,7 +146,7 @@ mod other {
     use super::{Pointer, SimWindow};
 
     /// Stand-in on systems other than Windows: the sim's window is never in front,
-    /// and the cursor is never touched.
+    /// the cursor is never touched, and the wheel never counts as pressed.
     #[derive(Debug, Default)]
     pub struct SystemPointer;
 
@@ -150,6 +160,10 @@ mod other {
         }
 
         fn move_cursor(&mut self, _to: (i32, i32)) {}
+
+        fn wheel_pressed(&mut self) -> bool {
+            false
+        }
     }
 }
 

@@ -398,13 +398,14 @@ impl AxisPosition {
         Self((self.0 * kept + speed.0 * reach).clamp(-1.0, 1.0))
     }
 
-    /// The value for the sim. The sim's documented position values are negative for
-    /// left and for elevator down, the same directions as in this program, so the
-    /// value is sent as it is unless `reverse` is set.
+    /// The value for the sim. The sim's two axis inputs count the other way round
+    /// than the positions in this program: a positive value turns the yoke left or
+    /// pushes it forward. The documentation does not say so; it was found in flight.
+    /// So the value is sent with its sign flipped, and as it is when `reverse` is set.
     pub fn sim_value(self, reverse: bool) -> SimAxisValue {
         // The position is within -1.0..=1.0, so the product fits an i32.
         let value = (self.0 * SimAxisValue::FULL as f32).round() as i32;
-        SimAxisValue(if reverse { -value } else { value })
+        SimAxisValue(if reverse { value } else { -value })
     }
 }
 
@@ -435,6 +436,33 @@ pub struct Settings {
     pub stall_rumble: RumbleStrength,
     /// The camera that follows the mouse.
     pub mouse_look: MouseLookSettings,
+    /// Which layout of the settings this is. A file without it comes from a version
+    /// before 0.3.1 and counts as layout 0. See [`Settings::brought_up_to_date`].
+    #[serde(default)]
+    pub layout: u32,
+}
+
+impl Settings {
+    /// The layout this version writes. Layout 1 came with 0.3.1, when the built-in
+    /// direction of roll and pitch was turned round.
+    pub const LAYOUT: u32 = 1;
+
+    /// Settings read from a file, changed so that they mean in this version what they
+    /// meant in the version that wrote them.
+    ///
+    /// Before layout 1 the two yoke axes went to the sim the wrong way round, and
+    /// Reverse had to be ticked for the right direction. Now the right direction is
+    /// built in. Both flags are flipped once, so every axis keeps turning the way it
+    /// did: a box that had to be ticked is now unticked.
+    #[must_use]
+    pub fn brought_up_to_date(mut self) -> Self {
+        if self.layout < 1 {
+            self.roll.reverse = !self.roll.reverse;
+            self.pitch.reverse = !self.pitch.reverse;
+        }
+        self.layout = Self::LAYOUT;
+        self
+    }
 }
 
 impl Default for Settings {
@@ -447,6 +475,7 @@ impl Default for Settings {
             autopilot_stand_aside: true,
             stall_rumble: RumbleStrength::default(),
             mouse_look: MouseLookSettings::default(),
+            layout: Self::LAYOUT,
         }
     }
 }
@@ -745,8 +774,9 @@ mod tests {
             AxisPosition::NEUTRAL.sim_value(false),
             SimAxisValue::NEUTRAL
         );
-        assert_eq!(right_stop.sim_value(false).get(), 16383);
-        assert_eq!(right_stop.sim_value(true).get(), -16383);
+        // The sim counts the other way round: right is negative there.
+        assert_eq!(right_stop.sim_value(false).get(), -16383);
+        assert_eq!(right_stop.sim_value(true).get(), 16383);
     }
 
     #[test]
@@ -1105,6 +1135,74 @@ mod tests {
         assert!(!settings.autopilot_stand_aside);
         assert!(!settings.mouse_look.enabled);
         assert_eq!(settings.mouse_look, MouseLookSettings::default());
+        // No layout number in the file: it counts as the old layout.
+        assert_eq!(settings.layout, 0);
+    }
+
+    #[test]
+    fn old_settings_keep_their_direction_when_the_built_in_one_is_turned_round() {
+        // Stored by 0.2 with Reverse ticked on both axes, as the right direction needed.
+        let stored = "(roll:(max_speed:50.0,reverse:true),pitch:(max_speed:50.0,reverse:true),\
+            dead_zone:10.0,return_strength:100.0,autopilot_stand_aside:true,stall_rumble:50.0)";
+        let old: Settings = ron::from_str(stored).expect("a 0.2 settings file must load");
+        let right_and_back = Yoke {
+            roll: AxisPosition(0.5),
+            pitch: AxisPosition(0.25),
+        };
+
+        let now = old.brought_up_to_date();
+
+        // The boxes are unticked now, and the sim gets what it got before: before,
+        // "reversed" meant the position with its sign flipped.
+        assert!(!now.roll.reverse);
+        assert!(!now.pitch.reverse);
+        assert_eq!(now.layout, Settings::LAYOUT);
+        let sent = right_and_back.sim_axes(&now);
+        assert_eq!(sent.ailerons().get(), -8192);
+        assert_eq!(sent.elevator().get(), -4096);
+    }
+
+    #[test]
+    fn old_settings_with_one_box_ticked_keep_both_axes_as_they_were() {
+        let stored = "(roll:(max_speed:50.0,reverse:true),pitch:(max_speed:50.0,reverse:false),\
+            dead_zone:10.0)";
+        let old: Settings = ron::from_str(stored).expect("a 0.1 settings file must load");
+
+        let now = old.brought_up_to_date();
+
+        assert!(!now.roll.reverse);
+        assert!(now.pitch.reverse);
+    }
+
+    #[test]
+    fn settings_of_this_version_are_left_as_they_are() {
+        let mut settings = Settings::default();
+        settings.roll.reverse = true;
+        let stored = ron::ser::to_string(&settings).expect("settings must be storable");
+
+        let loaded: Settings = ron::from_str(&stored).expect("stored settings must load");
+        let now = loaded.brought_up_to_date();
+
+        assert_eq!(loaded.layout, Settings::LAYOUT);
+        assert_eq!(now, settings);
+        // Bringing up to date twice changes nothing more.
+        assert_eq!(now.brought_up_to_date(), settings);
+    }
+
+    #[test]
+    fn untouched_start_settings_send_the_right_direction() {
+        let settings = Settings::default();
+        let right_and_forward = Yoke {
+            roll: AxisPosition(1.0),
+            pitch: AxisPosition(-1.0),
+        };
+
+        let sent = right_and_forward.sim_axes(&settings);
+
+        // Found in flight: for the sim, right is negative and forward is positive.
+        assert!(!settings.roll.reverse && !settings.pitch.reverse);
+        assert_eq!(sent.ailerons().get(), -16383);
+        assert_eq!(sent.elevator().get(), 16383);
     }
 
     #[test]

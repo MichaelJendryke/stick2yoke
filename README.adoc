@@ -85,10 +85,12 @@ window and can always click, and the cockpit camera turns to where the mouse mov
 small movement turns it a little, a fast one turns it fast.
 
 . Tick "Follows the mouse". Nothing happens yet.
-. In the cockpit, press the controller's touchpad. The camera now follows the mouse.
-. Press the touchpad again for a free cursor, for the toolbar or the tablet.
+. In the cockpit, click the mouse wheel. The camera now follows the mouse.
+. Click the wheel again for a free cursor, for the toolbar or the tablet.
 
-If the touchpad press has an assignment in the sim, remove it. In the sim's menus,
+The wheel click only counts while the sim's window is in front. The sim receives
+the click as well: if it has an assignment in the sim's mouse settings, remove it,
+and a click with the cursor on a knob still pushes that knob. In the sim's menus,
 while paused, and when another window is in front, the cursor is free by itself.
 
 Sensitivity:: at 100 % what was under the cursor comes exactly to the middle.
@@ -141,8 +143,10 @@ with a PS5 controller. The maths, the decoding of the controller's reports and o
 sim's answers, and the loop are covered by tests.
 
 The sim's documentation does not say which sign means left or nose-up for the two
-axis inputs. The default follows the documented position values. If an axis is
-mirrored, tick Reverse.
+axis inputs. Found in flight: a positive value turns the yoke left or pushes it
+forward. Since 0.3.1 that is built in, and Reverse turns an axis the other way.
+Settings saved by an older version are carried over so that each axis keeps its
+direction: a Reverse box that had to be ticked is now unticked.
 
 An add-on aircraft with an autopilot of its own may not tell the sim that it is on.
 The Autopilot line in the window shows what the program sees.
