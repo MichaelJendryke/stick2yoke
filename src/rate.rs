@@ -179,12 +179,151 @@ impl TurnSpeed {
     pub fn share_of(self, max: MaxSpeed) -> f32 {
         (self.0 / max.0).clamp(-1.0, 1.0)
     }
+
+    /// The speed that took an axis from `from` to `to` in `elapsed`. This is what the
+    /// yoke really did, with the pull of the air and the stops included.
+    pub fn between(from: AxisPosition, to: AxisPosition, elapsed: Duration) -> Self {
+        let seconds = elapsed.as_secs_f32();
+        if seconds <= 0.0 {
+            return Self::STOPPED;
+        }
+        Self((to.0 - from.0) / seconds)
+    }
 }
 
 /// Turning speed for one axis: the stick deflection outside the dead zone, times the
 /// speed at full stick.
 pub fn turn_speed(deflection: Deflection, dead_zone: DeadZone, max: MaxSpeed) -> TurnSpeed {
     TurnSpeed(dead_zone.apply(deflection).value() * max.0)
+}
+
+/// Indicated airspeed in knots, as read from the sim.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Airspeed(f32);
+
+impl Airspeed {
+    /// Far above anything the sim reports. Keeps a broken reading from doing harm.
+    const MAX_KNOTS: f32 = 2000.0;
+
+    pub fn from_knots(knots: f32) -> Self {
+        if knots.is_nan() {
+            return Self(0.0);
+        }
+        Self(knots.clamp(0.0, Self::MAX_KNOTS))
+    }
+
+    pub fn knots(self) -> f32 {
+        self.0
+    }
+}
+
+/// How fast the deflection of a yoke axis shrinks under the pull of the air: the share
+/// of the remaining deflection lost per second. Zero means the yoke stays where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ReturnRate(f32);
+
+impl ReturnRate {
+    pub const NONE: Self = Self(0.0);
+
+    pub fn per_second(self) -> f32 {
+        self.0
+    }
+}
+
+/// How strongly the air pushes the yoke back to neutral. The setting is given at
+/// 150 knots: 100 % per second means a fully deflected yoke starts back at 100 % per
+/// second there. Stored in settings as percent per second. Zero switches the return off.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "f32", into = "f32")]
+pub struct ReturnStrength(f32);
+
+impl ReturnStrength {
+    pub const MAX_PERCENT: f32 = 300.0;
+    pub const DEFAULT_PERCENT: f32 = 100.0;
+    /// The airspeed the setting is given at.
+    pub const REFERENCE_KNOTS: f32 = 150.0;
+
+    pub fn from_percent_per_second(percent: f32) -> Self {
+        if percent.is_nan() {
+            return Self::default();
+        }
+        Self(percent.clamp(0.0, Self::MAX_PERCENT) / 100.0)
+    }
+
+    pub fn percent_per_second(self) -> f32 {
+        self.0 * 100.0
+    }
+
+    /// The return rate at `airspeed`. The load of the air on the control surfaces grows
+    /// with the square of the airspeed, and so does the pull on the yoke: none standing
+    /// still, four times as much at twice the speed.
+    pub fn rate_at(self, airspeed: Airspeed) -> ReturnRate {
+        let ratio = airspeed.knots() / Self::REFERENCE_KNOTS;
+        ReturnRate(self.0 * ratio * ratio)
+    }
+}
+
+impl Default for ReturnStrength {
+    fn default() -> Self {
+        Self::from_percent_per_second(Self::DEFAULT_PERCENT)
+    }
+}
+
+impl From<f32> for ReturnStrength {
+    fn from(percent: f32) -> Self {
+        Self::from_percent_per_second(percent)
+    }
+}
+
+impl From<ReturnStrength> for f32 {
+    fn from(strength: ReturnStrength) -> Self {
+        strength.percent_per_second()
+    }
+}
+
+/// Strength of the controller rumble, off to full. Stored in settings as percent.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "f32", into = "f32")]
+pub struct RumbleStrength(f32);
+
+impl RumbleStrength {
+    pub const OFF: Self = Self(0.0);
+    pub const DEFAULT_PERCENT: f32 = 50.0;
+
+    pub fn from_percent(percent: f32) -> Self {
+        if percent.is_nan() {
+            return Self::default();
+        }
+        Self(percent.clamp(0.0, 100.0) / 100.0)
+    }
+
+    pub fn percent(self) -> f32 {
+        self.0 * 100.0
+    }
+
+    /// The value for the controller's motors, 0 to 255.
+    pub fn motor_value(self) -> u8 {
+        // The strength is within 0.0..=1.0, so the product fits a u8.
+        (self.0 * f32::from(u8::MAX)).round() as u8
+    }
+}
+
+impl Default for RumbleStrength {
+    fn default() -> Self {
+        Self::from_percent(Self::DEFAULT_PERCENT)
+    }
+}
+
+impl From<f32> for RumbleStrength {
+    fn from(percent: f32) -> Self {
+        Self::from_percent(percent)
+    }
+}
+
+impl From<RumbleStrength> for f32 {
+    fn from(strength: RumbleStrength) -> Self {
+        strength.percent()
+    }
 }
 
 /// Value for one of the sim's axis inputs, -16383 to 16383.
@@ -237,10 +376,24 @@ impl AxisPosition {
         self.0 * 100.0
     }
 
-    /// The position after turning at `speed` for `elapsed`, limited to the stops.
+    /// The position after `elapsed`, limited to the stops. The stick turns the axis at
+    /// `speed` while the air pulls it back toward neutral at `back` times its
+    /// deflection: `position' = speed - back x position`. This is solved exactly for
+    /// the whole time, so it is right for any step length and never overshoots.
+    /// Holding the stick, the two balance at `position = speed / back`.
     #[must_use]
-    pub fn advance(self, speed: TurnSpeed, elapsed: Duration) -> Self {
-        Self((self.0 + speed.0 * elapsed.as_secs_f32()).clamp(-1.0, 1.0))
+    pub fn advance(self, speed: TurnSpeed, back: ReturnRate, elapsed: Duration) -> Self {
+        let seconds = elapsed.as_secs_f32();
+        let rate = back.0;
+        // The share of the deflection that is left after `seconds`.
+        let kept = (-rate * seconds).exp();
+        // How long the stick speed counts for. Without return that is all of `seconds`.
+        let reach = if rate > 0.0 {
+            -(-rate * seconds).exp_m1() / rate
+        } else {
+            seconds
+        };
+        Self((self.0 * kept + speed.0 * reach).clamp(-1.0, 1.0))
     }
 
     /// The value for the sim. The sim's documented position values are negative for
@@ -263,19 +416,40 @@ pub struct AxisSettings {
     pub reverse: bool,
 }
 
-/// Everything the user can set in the window.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+/// Everything the user can set in the window. A settings file that lacks a field,
+/// such as one written by an older version, gets that field's start value.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub roll: AxisSettings,
     pub pitch: AxisSettings,
     /// One dead zone for both stick axes.
     pub dead_zone: DeadZone,
+    /// How strongly the air pushes the yoke back to neutral, for both axes.
+    pub return_strength: ReturnStrength,
+    /// Ignore the stick while the autopilot is on.
+    pub autopilot_stand_aside: bool,
+    /// Rumble of the controller at the stall warning.
+    pub stall_rumble: RumbleStrength,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            roll: AxisSettings::default(),
+            pitch: AxisSettings::default(),
+            dead_zone: DeadZone::default(),
+            return_strength: ReturnStrength::default(),
+            autopilot_stand_aside: true,
+            stall_rumble: RumbleStrength::default(),
+        }
+    }
 }
 
 #[cfg(test)]
 impl Settings {
-    /// Settings for tests: no dead zone, the same speed on both axes, nothing reversed.
+    /// Settings for tests: no dead zone, the same speed on both axes, nothing reversed,
+    /// no return. The rest as it starts.
     pub(crate) fn plain(speed_percent: f32) -> Self {
         let axis = AxisSettings {
             max_speed: MaxSpeed::from_percent_per_second(speed_percent),
@@ -285,6 +459,8 @@ impl Settings {
             roll: axis,
             pitch: axis,
             dead_zone: DeadZone::from_percent(0.0),
+            return_strength: ReturnStrength::from_percent_per_second(0.0),
+            ..Self::default()
         }
     }
 }
@@ -326,6 +502,14 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// The speed of both axes that took the yoke from `from` to `to` in `elapsed`.
+    pub fn between(from: Yoke, to: Yoke, elapsed: Duration) -> Self {
+        Self {
+            roll: TurnSpeed::between(from.roll, to.roll, elapsed),
+            pitch: TurnSpeed::between(from.pitch, to.pitch, elapsed),
+        }
+    }
+
     pub fn roll(self) -> TurnSpeed {
         self.roll
     }
@@ -343,6 +527,7 @@ pub struct Step {
 }
 
 impl Step {
+    /// How fast the yoke really moved in this step.
     pub fn turn(self) -> Turn {
         self.turn
     }
@@ -370,9 +555,24 @@ impl YokeEngine {
         self.yoke = Yoke::NEUTRAL;
     }
 
-    /// One step: a new stick press centres the yoke, then the stick turns it for
-    /// `elapsed` (at most [`MAX_STEP`]). Holding the press does not keep it centred.
-    pub fn step(&mut self, stick: Stick, settings: &Settings, elapsed: Duration) -> Step {
+    /// Holds the yoke at neutral and leaves the stick out, as while the autopilot
+    /// flies. The press is still followed, so one held through this time is not taken
+    /// for a new press afterwards.
+    pub fn stand_aside(&mut self, stick: Stick) {
+        self.was_pressed = stick.pressed();
+        self.centre();
+    }
+
+    /// One step: a new stick press centres the yoke, then for `elapsed` (at most
+    /// [`MAX_STEP`]) the stick turns it and the air pulls it back. Holding the press
+    /// does not keep it centred. Without an airspeed there is no pull.
+    pub fn step(
+        &mut self,
+        stick: Stick,
+        settings: &Settings,
+        airspeed: Option<Airspeed>,
+        elapsed: Duration,
+    ) -> Step {
         let centred = stick.pressed() && !self.was_pressed;
         self.was_pressed = stick.pressed();
         if centred {
@@ -380,15 +580,27 @@ impl YokeEngine {
         }
 
         let elapsed = elapsed.min(MAX_STEP);
-        let turn = Turn {
-            roll: turn_speed(stick.x(), settings.dead_zone, settings.roll.max_speed),
-            pitch: turn_speed(stick.y(), settings.dead_zone, settings.pitch.max_speed),
+        let back = match airspeed {
+            Some(airspeed) => settings.return_strength.rate_at(airspeed),
+            None => ReturnRate::NONE,
         };
+        let before = self.yoke;
         self.yoke = Yoke {
-            roll: self.yoke.roll.advance(turn.roll, elapsed),
-            pitch: self.yoke.pitch.advance(turn.pitch, elapsed),
+            roll: before.roll.advance(
+                turn_speed(stick.x(), settings.dead_zone, settings.roll.max_speed),
+                back,
+                elapsed,
+            ),
+            pitch: before.pitch.advance(
+                turn_speed(stick.y(), settings.dead_zone, settings.pitch.max_speed),
+                back,
+                elapsed,
+            ),
         };
-        Step { turn, centred }
+        Step {
+            turn: Turn::between(before, self.yoke, elapsed),
+            centred,
+        }
     }
 }
 
@@ -506,8 +718,9 @@ mod tests {
             MaxSpeed::from_percent_per_second(100.0),
         );
 
-        let half = AxisPosition::NEUTRAL.advance(speed, Duration::from_millis(500));
-        let stop = half.advance(speed, Duration::from_secs(5));
+        let half =
+            AxisPosition::NEUTRAL.advance(speed, ReturnRate::NONE, Duration::from_millis(500));
+        let stop = half.advance(speed, ReturnRate::NONE, Duration::from_secs(5));
 
         assert!(close(half.value(), 0.5));
         assert_eq!(stop.value(), 1.0);
@@ -520,7 +733,8 @@ mod tests {
             DeadZone::from_percent(0.0),
             MaxSpeed::from_percent_per_second(100.0),
         );
-        let right_stop = AxisPosition::NEUTRAL.advance(speed, Duration::from_secs(2));
+        let right_stop =
+            AxisPosition::NEUTRAL.advance(speed, ReturnRate::NONE, Duration::from_secs(2));
 
         assert_eq!(
             AxisPosition::NEUTRAL.sim_value(false),
@@ -554,6 +768,9 @@ mod tests {
         assert!(close(settings.dead_zone.percent(), 10.0));
         assert!(!settings.roll.reverse);
         assert!(!settings.pitch.reverse);
+        assert!(close(settings.return_strength.percent_per_second(), 100.0));
+        assert!(settings.autopilot_stand_aside);
+        assert!(close(settings.stall_rumble.percent(), 50.0));
     }
 
     #[test]
@@ -561,12 +778,12 @@ mod tests {
         let settings = Settings::default();
         let mut engine = YokeEngine::default();
         for _ in 0..50 {
-            engine.step(stick(1.0, -1.0, false), &settings, TICK);
+            engine.step(stick(1.0, -1.0, false), &settings, None, TICK);
         }
         let held = engine.yoke();
 
         for _ in 0..500 {
-            engine.step(Stick::REST, &settings, TICK);
+            engine.step(Stick::REST, &settings, None, TICK);
         }
 
         assert_eq!(engine.yoke(), held);
@@ -580,7 +797,7 @@ mod tests {
         let mut engine = YokeEngine::default();
 
         for _ in 0..100 {
-            engine.step(stick(1.0, 0.0, false), &settings, TICK);
+            engine.step(stick(1.0, 0.0, false), &settings, None, TICK);
         }
 
         assert!((engine.yoke().roll().value() - 0.5).abs() < 1e-3);
@@ -592,15 +809,15 @@ mod tests {
         let settings = Settings::default();
         let mut engine = YokeEngine::default();
         for _ in 0..50 {
-            engine.step(stick(1.0, 1.0, false), &settings, TICK);
+            engine.step(stick(1.0, 1.0, false), &settings, None, TICK);
         }
 
-        let pressed = engine.step(stick(0.0, 0.0, true), &settings, TICK);
+        let pressed = engine.step(stick(0.0, 0.0, true), &settings, None, TICK);
         assert!(pressed.centred());
         assert_eq!(engine.yoke(), Yoke::NEUTRAL);
 
         // Still held, now with the stick pushed: the yoke moves away again.
-        let held = engine.step(stick(1.0, 0.0, true), &settings, TICK);
+        let held = engine.step(stick(1.0, 0.0, true), &settings, None, TICK);
         assert!(!held.centred());
         assert!(engine.yoke().roll().value() > 0.0);
     }
@@ -610,8 +827,281 @@ mod tests {
         let settings = Settings::plain(100.0);
         let mut engine = YokeEngine::default();
 
-        engine.step(stick(1.0, 0.0, false), &settings, Duration::from_secs(10));
+        engine.step(
+            stick(1.0, 0.0, false),
+            &settings,
+            None,
+            Duration::from_secs(10),
+        );
 
         assert!(close(engine.yoke().roll().value(), MAX_STEP.as_secs_f32()));
+    }
+
+    /// A position, reached by turning at full speed from neutral.
+    fn position(value: f32) -> AxisPosition {
+        let full = turn_speed(
+            Deflection::new(1.0),
+            DeadZone::from_percent(0.0),
+            MaxSpeed::from_percent_per_second(100.0),
+        );
+        AxisPosition::NEUTRAL.advance(full, ReturnRate::NONE, Duration::from_secs_f32(value))
+    }
+
+    fn knots(value: f32) -> Option<Airspeed> {
+        Some(Airspeed::from_knots(value))
+    }
+
+    #[test]
+    fn airspeed_is_never_negative_or_nan() {
+        assert_eq!(Airspeed::from_knots(-20.0).knots(), 0.0);
+        assert_eq!(Airspeed::from_knots(f32::NAN).knots(), 0.0);
+        assert_eq!(Airspeed::from_knots(142.0).knots(), 142.0);
+        assert_eq!(Airspeed::from_knots(1.0e9).knots(), 2000.0);
+    }
+
+    #[test]
+    fn return_grows_with_the_square_of_the_airspeed() {
+        let strength = ReturnStrength::from_percent_per_second(100.0);
+
+        assert!(close(
+            strength.rate_at(Airspeed::from_knots(150.0)).per_second(),
+            1.0
+        ));
+        assert!(close(
+            strength.rate_at(Airspeed::from_knots(300.0)).per_second(),
+            4.0
+        ));
+        assert!(close(
+            strength.rate_at(Airspeed::from_knots(75.0)).per_second(),
+            0.25
+        ));
+        assert_eq!(
+            strength.rate_at(Airspeed::from_knots(0.0)),
+            ReturnRate::NONE
+        );
+    }
+
+    #[test]
+    fn return_strength_of_zero_gives_no_return_at_any_airspeed() {
+        let off = ReturnStrength::from_percent_per_second(0.0);
+
+        assert_eq!(off.rate_at(Airspeed::from_knots(250.0)), ReturnRate::NONE);
+    }
+
+    #[test]
+    fn a_free_yoke_comes_half_way_back_in_the_half_time() {
+        let back =
+            ReturnStrength::from_percent_per_second(100.0).rate_at(Airspeed::from_knots(150.0));
+        let half_time = Duration::from_secs_f32(std::f32::consts::LN_2);
+
+        let in_one_step = position(0.8).advance(TurnSpeed::STOPPED, back, half_time);
+        let mut in_small_steps = position(0.8);
+        for _ in 0..100 {
+            in_small_steps = in_small_steps.advance(TurnSpeed::STOPPED, back, half_time / 100);
+        }
+
+        assert!(close(in_one_step.value(), 0.4));
+        assert!((in_small_steps.value() - 0.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_free_yoke_returns_from_either_side_and_never_overshoots() {
+        let back =
+            ReturnStrength::from_percent_per_second(300.0).rate_at(Airspeed::from_knots(400.0));
+
+        let from_right = position(1.0).advance(TurnSpeed::STOPPED, back, Duration::from_secs(60));
+        let short = position(0.5).advance(TurnSpeed::STOPPED, back, Duration::from_millis(10));
+
+        assert!(from_right.value() >= 0.0);
+        assert!(from_right.value() < 1e-6);
+        assert!(short.value() > 0.0);
+        assert!(short.value() < 0.5);
+    }
+
+    #[test]
+    fn a_held_stick_and_the_air_balance() {
+        let speed = turn_speed(
+            Deflection::new(1.0),
+            DeadZone::from_percent(0.0),
+            MaxSpeed::from_percent_per_second(50.0),
+        );
+        let back =
+            ReturnStrength::from_percent_per_second(200.0).rate_at(Airspeed::from_knots(150.0));
+
+        let mut held = AxisPosition::NEUTRAL;
+        for _ in 0..1000 {
+            held = held.advance(speed, back, TICK);
+        }
+
+        // 50 % per second against a pull of 2 per second: balance at 25 %.
+        assert!((held.value() - 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_balance_beyond_the_stop_ends_at_the_stop() {
+        let speed = turn_speed(
+            Deflection::new(-1.0),
+            DeadZone::from_percent(0.0),
+            MaxSpeed::from_percent_per_second(50.0),
+        );
+        let back =
+            ReturnStrength::from_percent_per_second(20.0).rate_at(Airspeed::from_knots(150.0));
+
+        let mut held = AxisPosition::NEUTRAL;
+        for _ in 0..2000 {
+            held = held.advance(speed, back, TICK);
+        }
+
+        assert_eq!(held.value(), -1.0);
+    }
+
+    #[test]
+    fn real_speed_is_the_way_covered_over_the_time() {
+        let speed = TurnSpeed::between(position(0.2), position(0.5), Duration::from_millis(600));
+
+        assert!(close(speed.percent_per_second(), 50.0));
+        assert_eq!(
+            TurnSpeed::between(position(0.2), position(0.5), Duration::ZERO),
+            TurnSpeed::STOPPED
+        );
+    }
+
+    #[test]
+    fn engine_without_airspeed_does_not_return() {
+        let settings = Settings::default();
+        let mut engine = YokeEngine::default();
+        for _ in 0..50 {
+            engine.step(stick(1.0, 0.0, false), &settings, None, TICK);
+        }
+        let held = engine.yoke();
+
+        for _ in 0..500 {
+            engine.step(Stick::REST, &settings, None, TICK);
+        }
+
+        assert_eq!(engine.yoke(), held);
+    }
+
+    #[test]
+    fn engine_with_return_switched_off_behaves_as_before_at_any_airspeed() {
+        let settings = Settings::plain(50.0);
+        let mut with_airspeed = YokeEngine::default();
+        let mut without = YokeEngine::default();
+
+        for _ in 0..100 {
+            with_airspeed.step(stick(1.0, -0.5, false), &settings, knots(220.0), TICK);
+            without.step(stick(1.0, -0.5, false), &settings, None, TICK);
+        }
+        for _ in 0..100 {
+            with_airspeed.step(Stick::REST, &settings, knots(220.0), TICK);
+            without.step(Stick::REST, &settings, None, TICK);
+        }
+
+        assert_eq!(with_airspeed.yoke(), without.yoke());
+        assert!(with_airspeed.yoke().roll().value() > 0.4);
+    }
+
+    #[test]
+    fn engine_returns_faster_at_higher_airspeed_and_not_standing_still() {
+        let settings = Settings::default();
+        let mut deflected = YokeEngine::default();
+        for _ in 0..100 {
+            deflected.step(stick(1.0, 1.0, false), &settings, None, TICK);
+        }
+        let start = deflected.yoke().roll().value();
+        let (mut standing, mut slow, mut fast) = (deflected, deflected, deflected);
+
+        for _ in 0..50 {
+            standing.step(Stick::REST, &settings, knots(0.0), TICK);
+            slow.step(Stick::REST, &settings, knots(90.0), TICK);
+            fast.step(Stick::REST, &settings, knots(200.0), TICK);
+        }
+
+        assert_eq!(standing.yoke().roll().value(), start);
+        assert!(slow.yoke().roll().value() < start);
+        assert!(fast.yoke().roll().value() < slow.yoke().roll().value());
+        assert!(fast.yoke().roll().value() > 0.0);
+        assert_eq!(fast.yoke().roll(), fast.yoke().pitch());
+    }
+
+    #[test]
+    fn engine_reports_the_real_speed_of_the_yoke() {
+        let settings = Settings::default();
+        let mut engine = YokeEngine::default();
+        for _ in 0..100 {
+            engine.step(stick(1.0, 0.0, false), &settings, None, TICK);
+        }
+
+        let returning = engine.step(Stick::REST, &settings, knots(150.0), TICK);
+        let mut resting = YokeEngine::default();
+        let at_rest = resting.step(Stick::REST, &settings, knots(150.0), TICK);
+
+        assert!(returning.turn().roll().percent_per_second() < 0.0);
+        assert_eq!(returning.turn().pitch(), TurnSpeed::STOPPED);
+        assert_eq!(at_rest.turn(), Turn::default());
+    }
+
+    #[test]
+    fn standing_aside_centres_the_yoke_and_follows_the_press() {
+        let settings = Settings::default();
+        let mut engine = YokeEngine::default();
+        for _ in 0..50 {
+            engine.step(stick(1.0, 1.0, false), &settings, None, TICK);
+        }
+
+        engine.stand_aside(stick(1.0, 0.0, true));
+        assert_eq!(engine.yoke(), Yoke::NEUTRAL);
+
+        // The press was held all along, so it is not a new one now.
+        let after = engine.step(stick(0.0, 0.0, true), &settings, None, TICK);
+        assert!(!after.centred());
+    }
+
+    #[test]
+    fn rumble_strength_maps_to_the_motor_range() {
+        assert_eq!(RumbleStrength::OFF.motor_value(), 0);
+        assert_eq!(RumbleStrength::from_percent(0.0), RumbleStrength::OFF);
+        assert_eq!(RumbleStrength::from_percent(100.0).motor_value(), 255);
+        assert_eq!(RumbleStrength::from_percent(50.0).motor_value(), 128);
+        assert_eq!(RumbleStrength::from_percent(400.0).motor_value(), 255);
+        assert_eq!(RumbleStrength::from_percent(-3.0).motor_value(), 0);
+        assert_eq!(
+            RumbleStrength::from_percent(f32::NAN),
+            RumbleStrength::default()
+        );
+    }
+
+    #[test]
+    fn a_settings_file_of_the_first_version_gets_the_new_start_values() {
+        // What version 0.1 stored: it knew nothing of the return, the autopilot or the rumble.
+        let stored = "(roll:(max_speed:80.0,reverse:true),pitch:(max_speed:50.0,reverse:false),dead_zone:15.0)";
+
+        let settings: Settings = ron::from_str(stored).expect("a 0.1 settings file must load");
+
+        assert!(close(settings.roll.max_speed.percent_per_second(), 80.0));
+        assert!(settings.roll.reverse);
+        assert!(close(settings.dead_zone.percent(), 15.0));
+        assert_eq!(settings.return_strength, ReturnStrength::default());
+        assert!(settings.autopilot_stand_aside);
+        assert_eq!(settings.stall_rumble, RumbleStrength::default());
+    }
+
+    #[test]
+    fn settings_survive_being_stored_and_loaded() {
+        let mut settings = Settings::plain(120.0);
+        settings.pitch.reverse = true;
+        settings.return_strength = ReturnStrength::from_percent_per_second(250.0);
+        settings.autopilot_stand_aside = false;
+        settings.stall_rumble = RumbleStrength::from_percent(80.0);
+
+        let stored = ron::ser::to_string(&settings).expect("settings must be storable");
+        let loaded: Settings = ron::from_str(&stored).expect("stored settings must load");
+
+        assert!(close(loaded.roll.max_speed.percent_per_second(), 120.0));
+        assert!(loaded.pitch.reverse);
+        assert!(close(loaded.return_strength.percent_per_second(), 250.0));
+        assert!(!loaded.autopilot_stand_aside);
+        assert!(close(loaded.stall_rumble.percent(), 80.0));
+        assert!(close(loaded.dead_zone.percent(), 0.0));
     }
 }

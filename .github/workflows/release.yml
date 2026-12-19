@@ -1,0 +1,80 @@
+name: Release
+
+# Tests the code, builds the Windows program and publishes it as a GitHub release.
+# A release is made when the version in Cargo.toml has none yet, so a new release
+# needs a new version number.
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# Creating the release and its tag is all this workflow may change.
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # The compiler version the program is developed with.
+  RUST_VERSION: "1.94.0"
+  # The same target as the program built by build-windows.sh.
+  TARGET: x86_64-pc-windows-gnu
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v6
+
+      - name: Install Rust and the Windows compiler
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --target "$TARGET"
+          rustup default "$RUST_VERSION"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Check the code for Linux and for Windows
+        run: |
+          cargo clippy --locked --all-targets -- --deny warnings
+          cargo clippy --locked --target "$TARGET" -- --deny warnings
+
+      - name: Build the Windows program
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: cargo build --release --locked --target "$TARGET"
+
+      # The compiler here is not the one of build-windows.sh. The program must still
+      # run on its own, with nothing but files every Windows has.
+      - name: Check that the program needs no compiler library files
+        run: |
+          needed=$(x86_64-w64-mingw32-objdump -p "target/$TARGET/release/stick2yoke.exe" | grep 'DLL Name' | tr '[:upper:]' '[:lower:]')
+          echo "$needed"
+          if echo "$needed" | grep -E 'libgcc|libwinpthread|libstdc\+\+|libmcfgthread'; then
+            echo "The program would need a compiler library file next to it." >&2
+            exit 1
+          fi
+
+      - name: Publish the release if this version has none
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "stick2yoke") | .version')
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag exists already. Nothing to publish."
+            exit 0
+          fi
+          gh release create "$tag" "target/$TARGET/release/stick2yoke.exe" \
+            --target "$GITHUB_SHA" \
+            --title "stick2yoke $version" \
+            --notes "Download stick2yoke.exe below. It needs SimConnect.dll from the developer kit of Microsoft Flight Simulator 2024, see the README." \
+            --generate-notes

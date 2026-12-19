@@ -30,8 +30,8 @@ fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(ui::APP_NAME)
-            .with_inner_size([500.0, 540.0])
-            .with_min_inner_size([480.0, 420.0]),
+            .with_inner_size([520.0, 620.0])
+            .with_min_inner_size([500.0, 480.0]),
         ..Default::default()
     };
     let window_shared = Arc::clone(&shared);

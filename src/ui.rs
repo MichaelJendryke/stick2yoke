@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::control::{ControllerState, Shared, Status};
-use crate::rate::{AxisSettings, DeadZone, MaxSpeed, Settings, TurnSpeed, Yoke};
-use crate::simlink::SimState;
+use crate::dualsense::Link;
+use crate::rate::{
+    AxisSettings, DeadZone, MaxSpeed, ReturnStrength, RumbleStrength, Settings, TurnSpeed, Yoke,
+};
+use crate::simlink::{SimReadings, SimState};
 
 /// Name of the program: window title and name of the folder the settings are kept in.
 pub const APP_NAME: &str = "stick2yoke";
@@ -23,11 +26,15 @@ const LOOP_STOPPED_AFTER: Duration = Duration::from_secs(1);
 
 const BAR_SIZE: egui::Vec2 = egui::vec2(150.0, 16.0);
 /// Width of the column with the row names, the same in every block so the sliders line up.
-const NAME_COLUMN: f32 = 110.0;
+const NAME_COLUMN: f32 = 130.0;
 const YOKE_BOX_SIDE: f32 = 150.0;
 const YOKE_DOT_RADIUS: f32 = 6.0;
 
 const GOOD: egui::Color32 = egui::Color32::from_rgb(90, 190, 110);
+
+const RETURN_HINT: &str = "How fast the air pushes the yoke back to neutral when the stick is \
+let go. It grows with the square of the airspeed: none standing still, four times as much at \
+twice the speed. 0 switches it off.";
 
 pub struct App {
     shared: Arc<Shared>,
@@ -89,7 +96,7 @@ pub fn draw(ui: &mut egui::Ui, status: &Status, settings: &mut Settings, loop_st
             &PITCH_WORDS,
         );
         ui.separator();
-        dead_zone_control(ui, &mut settings.dead_zone);
+        feel_controls(ui, settings);
         ui.separator();
         yoke_view(ui, status.yoke());
     });
@@ -129,48 +136,94 @@ fn signed_text(percent: f32, unit: &str, words: &DirectionWords) -> String {
     }
 }
 
-fn controller_text(state: &ControllerState) -> (String, bool) {
+/// How a status line is coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    /// All is well.
+    Good,
+    /// Something needs attention.
+    Warn,
+    /// Plain information.
+    Plain,
+}
+
+fn controller_text(state: &ControllerState) -> (String, Tone) {
     match state {
-        ControllerState::Missing => ("not found".to_owned(), false),
-        ControllerState::Blocked(reason) => (format!("found, but not usable: {reason}"), false),
-        ControllerState::Connected => ("connected".to_owned(), true),
+        ControllerState::Missing => ("not found".to_owned(), Tone::Warn),
+        ControllerState::Blocked(reason) => {
+            (format!("found, but not usable: {reason}"), Tone::Warn)
+        }
+        ControllerState::Connected(Some(Link::Cable)) => {
+            ("connected by cable".to_owned(), Tone::Good)
+        }
+        ControllerState::Connected(Some(Link::Bluetooth)) => {
+            ("connected by Bluetooth".to_owned(), Tone::Good)
+        }
+        ControllerState::Connected(None) => ("connected".to_owned(), Tone::Good),
     }
 }
 
-fn sim_text(state: &SimState) -> (String, bool) {
+fn sim_text(state: &SimState) -> (String, Tone) {
     match state {
-        SimState::WindowsOnly => ("this build cannot reach the sim (Windows only)".to_owned(), false),
+        SimState::WindowsOnly => (
+            "this build cannot reach the sim (Windows only)".to_owned(),
+            Tone::Warn,
+        ),
         SimState::LibraryMissing => (
             "SimConnect.dll not found. Install the sim's developer kit, or put the file next to this program."
                 .to_owned(),
-            false,
+            Tone::Warn,
         ),
-        SimState::Waiting(reason) => (format!("waiting for the sim: {reason}"), false),
-        SimState::Connected { complaint: None } => ("connected".to_owned(), true),
+        SimState::Waiting(reason) => (format!("waiting for the sim: {reason}"), Tone::Warn),
+        SimState::Connected { complaint: None } => ("connected".to_owned(), Tone::Good),
         SimState::Connected {
             complaint: Some(number),
         } => (
             format!("connected, but the sim reported error {number}"),
-            false,
+            Tone::Warn,
         ),
     }
 }
 
-fn status_row(ui: &mut egui::Ui, name: &str, (text, good): (String, bool)) {
+fn airspeed_text(flight: Option<SimReadings>) -> (String, Tone) {
+    match flight {
+        Some(flight) => (
+            format!("{:.0} knots", flight.airspeed().knots()),
+            Tone::Plain,
+        ),
+        None => ("not known".to_owned(), Tone::Plain),
+    }
+}
+
+fn autopilot_text(flight: Option<SimReadings>, standing_aside: bool) -> (String, Tone) {
+    match flight {
+        None => ("not known".to_owned(), Tone::Plain),
+        Some(flight) if !flight.autopilot_on() => ("off".to_owned(), Tone::Plain),
+        Some(_) if standing_aside => ("on, the stick is ignored".to_owned(), Tone::Warn),
+        Some(_) => ("on".to_owned(), Tone::Plain),
+    }
+}
+
+fn status_row(ui: &mut egui::Ui, name: &str, (text, tone): (String, Tone)) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{name}:"));
-        let colour = if good {
-            GOOD
-        } else {
-            ui.visuals().warn_fg_color
+        match tone {
+            Tone::Good => ui.colored_label(GOOD, text),
+            Tone::Warn => ui.colored_label(ui.visuals().warn_fg_color, text),
+            Tone::Plain => ui.label(text),
         };
-        ui.colored_label(colour, text);
     });
 }
 
 fn status_rows(ui: &mut egui::Ui, status: &Status, loop_stopped: bool) {
     status_row(ui, "Controller", controller_text(status.controller()));
     status_row(ui, "Simulator", sim_text(status.sim()));
+    status_row(ui, "Airspeed", airspeed_text(status.flight()));
+    status_row(
+        ui,
+        "Autopilot",
+        autopilot_text(status.flight(), status.standing_aside()),
+    );
     if loop_stopped {
         ui.colored_label(
             ui.visuals().error_fg_color,
@@ -215,16 +268,51 @@ fn axis_controls(
     });
 }
 
-fn dead_zone_control(ui: &mut egui::Ui, dead_zone: &mut DeadZone) {
-    settings_grid("dead zone").show(ui, |ui| {
+/// The settings that are not per axis: dead zone, return, autopilot, rumble.
+fn feel_controls(ui: &mut egui::Ui, settings: &mut Settings) {
+    settings_grid("feel").show(ui, |ui| {
         ui.label("Dead zone");
-        let mut percent = dead_zone.percent();
-        let slider = egui::Slider::new(&mut percent, 0.0..=DeadZone::MAX_PERCENT)
+        let mut dead_zone = settings.dead_zone.percent();
+        let slider = egui::Slider::new(&mut dead_zone, 0.0..=DeadZone::MAX_PERCENT)
             .fixed_decimals(0)
             .suffix(" % of stick travel");
         if ui.add(slider).changed() {
-            *dead_zone = DeadZone::from_percent(percent);
+            settings.dead_zone = DeadZone::from_percent(dead_zone);
         }
+        ui.end_row();
+
+        ui.label(format!(
+            "Return at {:.0} knots",
+            ReturnStrength::REFERENCE_KNOTS
+        ))
+        .on_hover_text(RETURN_HINT);
+        let mut back = settings.return_strength.percent_per_second();
+        let slider = egui::Slider::new(&mut back, 0.0..=ReturnStrength::MAX_PERCENT)
+            .fixed_decimals(0)
+            .suffix(" % per second");
+        if ui.add(slider).on_hover_text(RETURN_HINT).changed() {
+            settings.return_strength = ReturnStrength::from_percent_per_second(back);
+        }
+        ui.end_row();
+
+        ui.label("Autopilot");
+        ui.checkbox(
+            &mut settings.autopilot_stand_aside,
+            "Ignore the stick while it is on",
+        );
+        ui.end_row();
+
+        ui.label("Stall rumble");
+        ui.horizontal(|ui| {
+            let mut rumble = settings.stall_rumble.percent();
+            let slider = egui::Slider::new(&mut rumble, 0.0..=100.0)
+                .fixed_decimals(0)
+                .suffix(" %");
+            if ui.add(slider).changed() {
+                settings.stall_rumble = RumbleStrength::from_percent(rumble);
+            }
+            ui.weak("by cable only");
+        });
         ui.end_row();
     });
 }
@@ -290,6 +378,16 @@ fn yoke_view(ui: &mut egui::Ui, yoke: Yoke) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rate::Airspeed;
+
+    fn flight(knots: f32, autopilot_on: bool) -> Option<SimReadings> {
+        Some(SimReadings::new(
+            Airspeed::from_knots(knots),
+            autopilot_on,
+            false,
+            false,
+        ))
+    }
 
     #[test]
     fn signed_text_names_the_direction() {
@@ -316,26 +414,34 @@ mod tests {
     fn controller_states_have_their_own_text() {
         assert_eq!(
             controller_text(&ControllerState::Missing),
-            ("not found".to_owned(), false)
+            ("not found".to_owned(), Tone::Warn)
         );
         assert_eq!(
-            controller_text(&ControllerState::Connected),
-            ("connected".to_owned(), true)
+            controller_text(&ControllerState::Connected(None)),
+            ("connected".to_owned(), Tone::Good)
         );
-        let (text, good) = controller_text(&ControllerState::Blocked("access denied".to_owned()));
+        assert_eq!(
+            controller_text(&ControllerState::Connected(Some(Link::Cable))),
+            ("connected by cable".to_owned(), Tone::Good)
+        );
+        assert_eq!(
+            controller_text(&ControllerState::Connected(Some(Link::Bluetooth))),
+            ("connected by Bluetooth".to_owned(), Tone::Good)
+        );
+        let (text, tone) = controller_text(&ControllerState::Blocked("access denied".to_owned()));
         assert!(text.contains("access denied"));
-        assert!(!good);
+        assert_eq!(tone, Tone::Warn);
     }
 
     #[test]
     fn sim_states_have_their_own_text() {
         assert_eq!(
             sim_text(&SimState::Connected { complaint: None }),
-            ("connected".to_owned(), true)
+            ("connected".to_owned(), Tone::Good)
         );
-        let (complaint, good) = sim_text(&SimState::Connected { complaint: Some(7) });
+        let (complaint, tone) = sim_text(&SimState::Connected { complaint: Some(7) });
         assert!(complaint.contains('7'));
-        assert!(!good);
+        assert_eq!(tone, Tone::Warn);
         let (waiting, _) = sim_text(&SimState::Waiting("code 0x80004005".to_owned()));
         assert!(waiting.contains("0x80004005"));
         assert!(
@@ -344,5 +450,35 @@ mod tests {
                 .contains("SimConnect.dll")
         );
         assert!(sim_text(&SimState::WindowsOnly).0.contains("Windows"));
+    }
+
+    #[test]
+    fn airspeed_is_shown_in_whole_knots_or_as_not_known() {
+        assert_eq!(
+            airspeed_text(flight(141.6, false)),
+            ("142 knots".to_owned(), Tone::Plain)
+        );
+        assert_eq!(airspeed_text(None), ("not known".to_owned(), Tone::Plain));
+    }
+
+    #[test]
+    fn autopilot_line_says_when_the_stick_is_ignored() {
+        assert_eq!(
+            autopilot_text(None, false),
+            ("not known".to_owned(), Tone::Plain)
+        );
+        assert_eq!(
+            autopilot_text(flight(120.0, false), false),
+            ("off".to_owned(), Tone::Plain)
+        );
+        assert_eq!(
+            autopilot_text(flight(120.0, true), true),
+            ("on, the stick is ignored".to_owned(), Tone::Warn)
+        );
+        // Autopilot on, but the setting to stand aside is switched off.
+        assert_eq!(
+            autopilot_text(flight(120.0, true), false),
+            ("on".to_owned(), Tone::Plain)
+        );
     }
 }

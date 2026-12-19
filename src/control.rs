@@ -1,4 +1,4 @@
-//! The background loop: read the stick, move the yoke, send it to the sim.
+//! The background loop: read the stick and the sim, move the yoke, send it to the sim.
 //!
 //! The loop runs in its own thread, 100 times a second, so it keeps going while the
 //! window is hidden behind the sim. The controller and the sim sit behind two small
@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::dualsense::{DualSenseSource, Report, ReportKind};
-use crate::rate::{Settings, SimAxes, Stick, Turn, Yoke, YokeEngine};
-use crate::simlink::{SimLink, SimLinkError, SimState};
+use crate::dualsense::{DualSenseSource, Link, Report, ReportKind};
+use crate::rate::{RumbleStrength, Settings, SimAxes, Stick, Turn, Yoke, YokeEngine};
+use crate::simlink::{SimLink, SimLinkError, SimReadings, SimState};
 
 /// Time between two rounds of the loop.
 const ROUND: Duration = Duration::from_millis(10);
@@ -33,18 +33,26 @@ pub enum ControllerPoll {
     Report(Report),
 }
 
-/// Where the stick state comes from.
+/// The controller: where the stick state comes from, and what can rumble.
 pub trait StickSource {
     fn poll(&mut self, now: Instant) -> ControllerPoll;
+
+    /// Called every round with the rumble wanted right now. The controller is only
+    /// written to when that is needed.
+    fn rumble(&mut self, strength: RumbleStrength, now: Instant);
 }
 
-/// Where the yoke position goes.
-pub trait AxisSink {
-    /// Called once per round: keeps the link up and says how it stands.
+/// The sim: where the yoke position goes, and where the flight values come from.
+pub trait Simulator {
+    /// Called once per round: keeps the link up, takes in what the sim sent and says
+    /// how the link stands.
     fn maintain(&mut self, now: Instant) -> SimState;
 
     /// Sends both axis values. On failure the link is dropped and built up again.
     fn send(&mut self, axes: SimAxes, now: Instant) -> Result<(), SimLinkError>;
+
+    /// The newest values read from the sim. `None` while they are not known.
+    fn readings(&self) -> Option<SimReadings>;
 }
 
 /// State of the controller, shown in the window.
@@ -53,7 +61,18 @@ pub enum ControllerState {
     #[default]
     Missing,
     Blocked(String),
-    Connected,
+    /// Connected. How is known from the first report on.
+    Connected(Option<Link>),
+}
+
+/// What the yoke is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Motion {
+    pub yoke: Yoke,
+    /// How fast the yoke really moves.
+    pub turn: Turn,
+    /// The stick is left out because the autopilot is on.
+    pub standing_aside: bool,
 }
 
 /// What the loop reports to the window after each round.
@@ -61,17 +80,22 @@ pub enum ControllerState {
 pub struct Status {
     controller: ControllerState,
     sim: SimState,
-    turn: Turn,
-    yoke: Yoke,
+    flight: Option<SimReadings>,
+    motion: Motion,
 }
 
 impl Status {
-    pub fn new(controller: ControllerState, sim: SimState, turn: Turn, yoke: Yoke) -> Self {
+    pub fn new(
+        controller: ControllerState,
+        sim: SimState,
+        flight: Option<SimReadings>,
+        motion: Motion,
+    ) -> Self {
         Self {
             controller,
             sim,
-            turn,
-            yoke,
+            flight,
+            motion,
         }
     }
 
@@ -79,8 +103,8 @@ impl Status {
         Self::new(
             ControllerState::Missing,
             SimState::Waiting("starting".to_owned()),
-            Turn::default(),
-            Yoke::NEUTRAL,
+            None,
+            Motion::default(),
         )
     }
 
@@ -92,26 +116,49 @@ impl Status {
         &self.sim
     }
 
+    /// The values read from the sim. `None` while they are not known.
+    pub fn flight(&self) -> Option<SimReadings> {
+        self.flight
+    }
+
+    /// How fast the yoke really moves.
     pub fn turn(&self) -> Turn {
-        self.turn
+        self.motion.turn
     }
 
     pub fn yoke(&self) -> Yoke {
-        self.yoke
+        self.motion.yoke
+    }
+
+    /// Whether the stick is left out because the autopilot is on.
+    pub fn standing_aside(&self) -> bool {
+        self.motion.standing_aside
     }
 }
 
-/// The time and kind of the last report, to notice a controller that went silent.
+/// The rumble wanted right now: the setting's strength while the stall warning is on
+/// and the aircraft is off the ground, otherwise none.
+fn wanted_rumble(settings: &Settings, flight: Option<SimReadings>) -> RumbleStrength {
+    match flight {
+        Some(flight) if flight.stall_warning() && !flight.on_ground() => settings.stall_rumble,
+        Some(_) => RumbleStrength::OFF,
+        None => RumbleStrength::OFF,
+    }
+}
+
+/// The time, kind and link of the last report: to notice a controller that went
+/// silent, and to know how it is connected.
 #[derive(Debug, Clone, Copy)]
 struct LastReport {
     at: Instant,
     kind: ReportKind,
+    link: Link,
 }
 
-/// One round after the other: stick in, yoke position out.
-pub struct ControlLoop<S, K> {
+/// One round after the other: stick and flight values in, yoke position out.
+pub struct ControlLoop<S, M> {
     source: S,
-    sink: K,
+    sim: M,
     engine: YokeEngine,
     stick: Stick,
     last_report: Option<LastReport>,
@@ -121,11 +168,11 @@ pub struct ControlLoop<S, K> {
     last_round: Instant,
 }
 
-impl<S: StickSource, K: AxisSink> ControlLoop<S, K> {
-    pub fn new(source: S, sink: K, now: Instant) -> Self {
+impl<S: StickSource, M: Simulator> ControlLoop<S, M> {
+    pub fn new(source: S, sim: M, now: Instant) -> Self {
         Self {
             source,
-            sink,
+            sim,
             engine: YokeEngine::default(),
             stick: Stick::REST,
             last_report: None,
@@ -142,14 +189,9 @@ impl<S: StickSource, K: AxisSink> ControlLoop<S, K> {
         self.last_round = now;
 
         let controller = self.read_stick(now);
-        let step = self.engine.step(self.stick, settings, elapsed);
-        if step.centred() {
-            // A press always tells the sim, also when this program thinks the yoke
-            // is at neutral already.
-            self.last_sent = None;
-        }
 
-        let sim = self.sink.maintain(now);
+        let sim = self.sim.maintain(now);
+        let flight = self.sim.readings();
         let connected = sim.is_connected();
         if connected && !self.sim_connected {
             // A fresh link: the sim's yoke is taken to be at neutral. Start from there
@@ -158,13 +200,46 @@ impl<S: StickSource, K: AxisSink> ControlLoop<S, K> {
             self.last_sent = Some(SimAxes::NEUTRAL);
         }
         self.sim_connected = connected;
+
+        let standing_aside =
+            settings.autopilot_stand_aside && flight.is_some_and(SimReadings::autopilot_on);
+        let turn = if standing_aside {
+            // The autopilot flies. The yoke goes to neutral, which the rule "send only
+            // what changed" passes on to the sim once, and stays there.
+            self.engine.stand_aside(self.stick);
+            Turn::default()
+        } else {
+            let step = self.engine.step(
+                self.stick,
+                settings,
+                flight.map(SimReadings::airspeed),
+                elapsed,
+            );
+            if step.centred() {
+                // A press always tells the sim, also when this program thinks the yoke
+                // is at neutral already.
+                self.last_sent = None;
+            }
+            step.turn()
+        };
+
         let sim = if connected {
             self.send_if_changed(now, settings, sim)
         } else {
             sim
         };
+        self.source.rumble(wanted_rumble(settings, flight), now);
 
-        Status::new(controller, sim, step.turn(), self.engine.yoke())
+        Status::new(
+            controller,
+            sim,
+            flight,
+            Motion {
+                yoke: self.engine.yoke(),
+                turn,
+                standing_aside,
+            },
+        )
     }
 
     fn read_stick(&mut self, now: Instant) -> ControllerState {
@@ -181,15 +256,16 @@ impl<S: StickSource, K: AxisSink> ControlLoop<S, K> {
                 if self.silent_too_long(now) {
                     self.stick = Stick::REST;
                 }
-                ControllerState::Connected
+                ControllerState::Connected(self.last_report.map(|last| last.link))
             }
             ControllerPoll::Report(report) => {
                 self.stick = report.stick();
                 self.last_report = Some(LastReport {
                     at: now,
                     kind: report.kind(),
+                    link: report.link(),
                 });
-                ControllerState::Connected
+                ControllerState::Connected(Some(report.link()))
             }
         }
     }
@@ -217,7 +293,7 @@ impl<S: StickSource, K: AxisSink> ControlLoop<S, K> {
         if self.last_sent == Some(axes) {
             return sim;
         }
-        match self.sink.send(axes, now) {
+        match self.sim.send(axes, now) {
             Ok(()) => {
                 self.last_sent = Some(axes);
                 sim
@@ -315,27 +391,38 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::rate::{Deflection, SimAxisValue};
+    use crate::rate::{Airspeed, Deflection, ReturnStrength, SimAxisValue};
 
-    /// A controller that says whatever the test last put in.
-    struct FakeSource(Rc<RefCell<ControllerPoll>>);
+    /// A controller that says whatever the test last put in, and notes the rumble it
+    /// is asked for.
+    struct FakeController {
+        poll: ControllerPoll,
+        rumble: RumbleStrength,
+    }
+
+    struct FakeSource(Rc<RefCell<FakeController>>);
 
     impl StickSource for FakeSource {
         fn poll(&mut self, _now: Instant) -> ControllerPoll {
-            self.0.borrow().clone()
+            self.0.borrow().poll.clone()
+        }
+
+        fn rumble(&mut self, strength: RumbleStrength, _now: Instant) {
+            self.0.borrow_mut().rumble = strength;
         }
     }
 
-    /// A sim link in the state the test sets, recording what it is sent.
+    /// A sim in the state the test sets, recording what it is sent.
     struct FakeSim {
         state: SimState,
+        readings: Option<SimReadings>,
         fail_sends: bool,
         sent: Vec<SimAxes>,
     }
 
-    struct FakeSink(Rc<RefCell<FakeSim>>);
+    struct FakeSimLink(Rc<RefCell<FakeSim>>);
 
-    impl AxisSink for FakeSink {
+    impl Simulator for FakeSimLink {
         fn maintain(&mut self, _now: Instant) -> SimState {
             self.0.borrow().state.clone()
         }
@@ -348,12 +435,16 @@ mod tests {
             sim.sent.push(axes);
             Ok(())
         }
+
+        fn readings(&self) -> Option<SimReadings> {
+            self.0.borrow().readings
+        }
     }
 
     /// The loop with a fake controller and a fake sim, and a clock the test advances.
     struct Bench {
-        control: ControlLoop<FakeSource, FakeSink>,
-        controller: Rc<RefCell<ControllerPoll>>,
+        control: ControlLoop<FakeSource, FakeSimLink>,
+        controller: Rc<RefCell<FakeController>>,
         sim: Rc<RefCell<FakeSim>>,
         settings: Settings,
         now: Instant,
@@ -361,9 +452,13 @@ mod tests {
 
     impl Bench {
         fn new(sim_state: SimState) -> Self {
-            let controller = Rc::new(RefCell::new(ControllerPoll::Missing));
+            let controller = Rc::new(RefCell::new(FakeController {
+                poll: ControllerPoll::Missing,
+                rumble: RumbleStrength::OFF,
+            }));
             let sim = Rc::new(RefCell::new(FakeSim {
                 state: sim_state,
+                readings: None,
                 fail_sends: false,
                 sent: Vec::new(),
             }));
@@ -372,7 +467,7 @@ mod tests {
             Self {
                 control: ControlLoop::new(
                     FakeSource(Rc::clone(&controller)),
-                    FakeSink(Rc::clone(&sim)),
+                    FakeSimLink(Rc::clone(&sim)),
                     now,
                 ),
                 controller,
@@ -390,8 +485,20 @@ mod tests {
             bench
         }
 
+        /// A connected bench in flight: return switched on, the sim reporting values.
+        fn flying(knots: f32) -> Self {
+            let mut bench = Self::connected();
+            bench.settings.return_strength = ReturnStrength::from_percent_per_second(100.0);
+            bench.set_flight(flight(knots));
+            bench
+        }
+
         fn set_controller(&mut self, poll: ControllerPoll) {
-            *self.controller.borrow_mut() = poll;
+            self.controller.borrow_mut().poll = poll;
+        }
+
+        fn set_flight(&mut self, readings: SimReadings) {
+            self.sim.borrow_mut().readings = Some(readings);
         }
 
         /// Runs `rounds` rounds of 10 ms each and returns the last status.
@@ -407,17 +514,39 @@ mod tests {
         fn sent(&self) -> Vec<SimAxes> {
             self.sim.borrow().sent.clone()
         }
+
+        fn rumble(&self) -> RumbleStrength {
+            self.controller.borrow().rumble
+        }
     }
 
     fn report(x: f32, y: f32, pressed: bool, kind: ReportKind) -> ControllerPoll {
+        let link = match kind {
+            ReportKind::Full => Link::Cable,
+            ReportKind::Short => Link::Bluetooth,
+        };
         ControllerPoll::Report(Report::new(
             Stick::new(Deflection::new(x), Deflection::new(y), pressed),
             kind,
+            link,
         ))
     }
 
     fn full(x: f32, y: f32, pressed: bool) -> ControllerPoll {
         report(x, y, pressed, ReportKind::Full)
+    }
+
+    /// In the air at `knots`, autopilot off, no stall warning.
+    fn flight(knots: f32) -> SimReadings {
+        SimReadings::new(Airspeed::from_knots(knots), false, false, false)
+    }
+
+    fn autopilot_on(knots: f32) -> SimReadings {
+        SimReadings::new(Airspeed::from_knots(knots), true, false, false)
+    }
+
+    fn stalling(on_ground: bool) -> SimReadings {
+        SimReadings::new(Airspeed::from_knots(60.0), false, true, on_ground)
     }
 
     #[test]
@@ -429,8 +558,11 @@ mod tests {
 
         assert!((status.yoke().roll().value() - 0.5).abs() < 1e-3);
         assert_eq!(status.yoke().pitch().value(), 0.0);
-        assert_eq!(status.controller(), &ControllerState::Connected);
-        assert!((status.turn().roll().percent_per_second() - 50.0).abs() < 1e-3);
+        assert_eq!(
+            status.controller(),
+            &ControllerState::Connected(Some(Link::Cable))
+        );
+        assert!((status.turn().roll().percent_per_second() - 50.0).abs() < 0.01);
     }
 
     #[test]
@@ -564,6 +696,31 @@ mod tests {
     }
 
     #[test]
+    fn the_controller_state_says_how_it_is_connected() {
+        let mut bench = Bench::connected();
+
+        bench.set_controller(ControllerPoll::Idle);
+        let before_any_report = bench.run(1);
+        bench.set_controller(report(0.0, 0.0, false, ReportKind::Short));
+        let by_bluetooth = bench.run(1);
+        bench.set_controller(ControllerPoll::Idle);
+        let quiet = bench.run(1);
+
+        assert_eq!(
+            before_any_report.controller(),
+            &ControllerState::Connected(None)
+        );
+        assert_eq!(
+            by_bluetooth.controller(),
+            &ControllerState::Connected(Some(Link::Bluetooth))
+        );
+        assert_eq!(
+            quiet.controller(),
+            &ControllerState::Connected(Some(Link::Bluetooth))
+        );
+    }
+
+    #[test]
     fn a_silent_controller_with_full_reports_stops_the_yoke() {
         let mut bench = Bench::connected();
         bench.set_controller(full(1.0, 0.0, false));
@@ -645,6 +802,222 @@ mod tests {
         let moved = status.yoke().roll().value() - before;
         assert!(moved > 0.0);
         assert!(moved < 0.05);
+    }
+
+    #[test]
+    fn in_flight_a_free_yoke_comes_back_and_the_sim_is_told() {
+        let mut bench = Bench::flying(150.0);
+        bench.set_controller(full(1.0, -1.0, false));
+        let pushed = bench.run(50);
+
+        bench.set_controller(full(0.0, 0.0, false));
+        let freed = bench.run(100);
+
+        assert!(pushed.yoke().roll().value() > 0.15);
+        assert!(freed.yoke().roll().value() > 0.0);
+        assert!(freed.yoke().roll().value() < pushed.yoke().roll().value() / 2.0);
+        assert!(freed.yoke().pitch().value() > pushed.yoke().pitch().value() / 2.0);
+        // The return shows as movement toward neutral: against the push.
+        assert!(freed.turn().roll().percent_per_second() < 0.0);
+        assert_eq!(
+            bench.sent().last(),
+            Some(&freed.yoke().sim_axes(&bench.settings))
+        );
+    }
+
+    #[test]
+    fn the_yoke_comes_back_faster_at_higher_airspeed() {
+        let mut slow = Bench::flying(90.0);
+        let mut fast = Bench::flying(200.0);
+        for bench in [&mut slow, &mut fast] {
+            bench.set_controller(full(1.0, 0.0, false));
+            bench.run(20);
+            bench.set_controller(full(0.0, 0.0, false));
+        }
+        let (slow_start, fast_start) = (
+            slow.control.engine.yoke().roll().value(),
+            fast.control.engine.yoke().roll().value(),
+        );
+
+        let slow_after = slow.run(50).yoke().roll().value();
+        let fast_after = fast.run(50).yoke().roll().value();
+
+        assert!(fast_after / fast_start < slow_after / slow_start);
+    }
+
+    #[test]
+    fn standing_still_the_yoke_stays_where_it_is() {
+        let mut bench = Bench::flying(0.0);
+        bench.set_controller(full(1.0, 0.0, false));
+        let pushed = bench.run(50);
+
+        bench.set_controller(full(0.0, 0.0, false));
+        let freed = bench.run(300);
+
+        assert_eq!(freed.yoke(), pushed.yoke());
+    }
+
+    #[test]
+    fn without_values_from_the_sim_the_yoke_stays_where_it_is() {
+        let mut bench = Bench::connected();
+        bench.settings.return_strength = ReturnStrength::from_percent_per_second(300.0);
+        bench.set_controller(full(1.0, 0.0, false));
+        let pushed = bench.run(50);
+
+        bench.set_controller(full(0.0, 0.0, false));
+        let freed = bench.run(300);
+
+        assert_eq!(freed.flight(), None);
+        assert_eq!(freed.yoke(), pushed.yoke());
+    }
+
+    #[test]
+    fn the_status_passes_on_what_the_sim_says() {
+        let mut bench = Bench::flying(142.0);
+
+        let status = bench.run(1);
+
+        assert_eq!(status.flight(), Some(flight(142.0)));
+        assert!(!status.standing_aside());
+    }
+
+    #[test]
+    fn the_autopilot_coming_on_puts_the_yoke_to_neutral_once() {
+        let mut bench = Bench::flying(0.0);
+        bench.set_controller(full(1.0, 1.0, false));
+        bench.run(50);
+        let sent_before = bench.sent().len();
+
+        bench.set_flight(autopilot_on(0.0));
+        let status = bench.run(100);
+
+        assert!(status.standing_aside());
+        assert_eq!(status.yoke(), Yoke::NEUTRAL);
+        assert_eq!(status.turn(), Turn::default());
+        assert_eq!(bench.sent().last(), Some(&SimAxes::NEUTRAL));
+        // One send for neutral, and nothing after it although the stick is still pushed.
+        assert_eq!(bench.sent().len(), sent_before + 1);
+    }
+
+    #[test]
+    fn the_autopilot_coming_on_with_the_yoke_at_neutral_sends_nothing() {
+        let mut bench = Bench::flying(150.0);
+        bench.set_controller(full(0.0, 0.0, false));
+        bench.run(10);
+
+        bench.set_flight(autopilot_on(150.0));
+        bench.set_controller(full(1.0, -1.0, true));
+        let status = bench.run(100);
+
+        assert!(status.standing_aside());
+        assert_eq!(status.yoke(), Yoke::NEUTRAL);
+        assert!(bench.sent().is_empty());
+    }
+
+    #[test]
+    fn after_the_autopilot_the_stick_works_again_from_neutral() {
+        let mut bench = Bench::flying(0.0);
+        bench.set_flight(autopilot_on(0.0));
+        bench.set_controller(full(1.0, 0.0, false));
+        let under_autopilot = bench.run(50);
+
+        bench.set_flight(flight(0.0));
+        let after = bench.run(100);
+
+        assert_eq!(under_autopilot.yoke(), Yoke::NEUTRAL);
+        assert!(!after.standing_aside());
+        assert!((after.yoke().roll().value() - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_press_held_through_the_autopilot_is_not_a_new_press_afterwards() {
+        let mut bench = Bench::flying(0.0);
+        bench.set_flight(autopilot_on(0.0));
+        bench.set_controller(full(0.0, 0.0, true));
+        bench.run(10);
+
+        bench.set_flight(flight(0.0));
+        bench.run(10);
+
+        assert!(bench.sent().is_empty());
+    }
+
+    #[test]
+    fn with_the_setting_off_the_stick_works_under_the_autopilot() {
+        let mut bench = Bench::flying(0.0);
+        bench.settings.autopilot_stand_aside = false;
+        bench.set_flight(autopilot_on(0.0));
+        bench.set_controller(full(1.0, 0.0, false));
+
+        let status = bench.run(100);
+
+        assert!(!status.standing_aside());
+        assert!((status.yoke().roll().value() - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_controller_rumbles_at_the_stall_warning_in_the_air() {
+        let mut bench = Bench::flying(60.0);
+        bench.run(1);
+        let before = bench.rumble();
+
+        bench.set_flight(stalling(false));
+        bench.run(1);
+        let in_the_stall = bench.rumble();
+
+        bench.set_flight(flight(90.0));
+        bench.run(1);
+        let recovered = bench.rumble();
+
+        assert_eq!(before, RumbleStrength::OFF);
+        assert_eq!(in_the_stall, bench.settings.stall_rumble);
+        assert!(in_the_stall.motor_value() > 0);
+        assert_eq!(recovered, RumbleStrength::OFF);
+    }
+
+    #[test]
+    fn no_rumble_on_the_ground_or_without_values_from_the_sim() {
+        let mut on_ground = Bench::flying(0.0);
+        on_ground.set_flight(stalling(true));
+        on_ground.run(1);
+
+        let mut unknown = Bench::connected();
+        unknown.run(1);
+
+        assert_eq!(on_ground.rumble(), RumbleStrength::OFF);
+        assert_eq!(unknown.rumble(), RumbleStrength::OFF);
+    }
+
+    #[test]
+    fn the_rumble_setting_sets_the_strength_and_zero_switches_it_off() {
+        let mut strong = Bench::flying(60.0);
+        strong.settings.stall_rumble = RumbleStrength::from_percent(100.0);
+        strong.set_flight(stalling(false));
+        strong.run(1);
+
+        let mut off = Bench::flying(60.0);
+        off.settings.stall_rumble = RumbleStrength::from_percent(0.0);
+        off.set_flight(stalling(false));
+        off.run(1);
+
+        assert_eq!(strong.rumble().motor_value(), 255);
+        assert_eq!(off.rumble().motor_value(), 0);
+    }
+
+    #[test]
+    fn the_rumble_also_works_while_the_autopilot_flies() {
+        let mut bench = Bench::flying(60.0);
+        bench.set_flight(SimReadings::new(
+            Airspeed::from_knots(60.0),
+            true,
+            true,
+            false,
+        ));
+
+        let status = bench.run(1);
+
+        assert!(status.standing_aside());
+        assert_eq!(bench.rumble(), bench.settings.stall_rumble);
     }
 
     #[test]

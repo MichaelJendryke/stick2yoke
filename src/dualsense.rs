@@ -1,15 +1,15 @@
 //! The PS5 controller (DualSense and DualSense Edge): find it, read it, decode its reports.
 //!
 //! The controller is read directly, next to the sim, which keeps reading it too.
-//! Report layout as in the Linux kernel driver (`hid-playstation.c`) and in SDL
-//! (`SDL_hidapi_ps5.c`).
+//! By cable it can also be made to rumble. Report layouts as in the Linux kernel
+//! driver (`hid-playstation.c`) and in SDL (`SDL_hidapi_ps5.c`).
 
 use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice, HidError};
 
 use crate::control::{ControllerPoll, StickSource};
-use crate::rate::{Deflection, Stick};
+use crate::rate::{Deflection, RumbleStrength, Stick};
 
 const SONY_VENDOR_ID: u16 = 0x054C;
 const DUALSENSE_PRODUCT_ID: u16 = 0x0CE6;
@@ -32,6 +32,21 @@ const MAX_REPORTS_PER_POLL: usize = 256;
 /// Longest report (Bluetooth, 78 bytes) fits with room to spare.
 const BUFFER_SIZE: usize = 128;
 
+/// Report number of the cable report that sets rumble, lights and triggers.
+const RUMBLE_REPORT: u8 = 0x02;
+/// Length of that report, report number included.
+const RUMBLE_REPORT_SIZE: usize = 63;
+/// Byte 1 says which parts of the report count. These two bits are "rumble the old
+/// way" and "use the motors for rumble". No other bit is set, so lights and triggers
+/// stay as they are. Both controller models accept the old way.
+const RUMBLE_FLAGS: u8 = 0x01 | 0x02;
+/// Bytes of the right and the left motor strength.
+const RUMBLE_RIGHT_AT: usize = 3;
+const RUMBLE_LEFT_AT: usize = 4;
+/// A rumble that is on is written again this often, in case the controller lets it
+/// run out.
+const RUMBLE_REFRESH: Duration = Duration::from_millis(500);
+
 /// How the controller sends its state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportKind {
@@ -43,16 +58,24 @@ pub enum ReportKind {
     Short,
 }
 
+/// How the controller is connected. The report it sends tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Cable,
+    Bluetooth,
+}
+
 /// One decoded controller report.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Report {
     stick: Stick,
     kind: ReportKind,
+    link: Link,
 }
 
 impl Report {
-    pub fn new(stick: Stick, kind: ReportKind) -> Self {
-        Self { stick, kind }
+    pub fn new(stick: Stick, kind: ReportKind, link: Link) -> Self {
+        Self { stick, kind, link }
     }
 
     pub fn stick(self) -> Stick {
@@ -61,6 +84,10 @@ impl Report {
 
     pub fn kind(self) -> ReportKind {
         self.kind
+    }
+
+    pub fn link(self) -> Link {
+        self.link
     }
 }
 
@@ -80,6 +107,7 @@ struct Layout {
     y: usize,
     buttons: usize,
     kind: ReportKind,
+    link: Link,
 }
 
 const CABLE_FULL: Layout = Layout {
@@ -87,18 +115,21 @@ const CABLE_FULL: Layout = Layout {
     y: 2,
     buttons: 9,
     kind: ReportKind::Full,
+    link: Link::Cable,
 };
 const BLUETOOTH_FULL: Layout = Layout {
     x: 2,
     y: 3,
     buttons: 10,
     kind: ReportKind::Full,
+    link: Link::Bluetooth,
 };
 const BLUETOOTH_SHORT: Layout = Layout {
     x: 1,
     y: 2,
     buttons: 6,
     kind: ReportKind::Short,
+    link: Link::Bluetooth,
 };
 
 /// Decodes the left stick from one raw report, report number first.
@@ -123,7 +154,38 @@ pub fn parse_report(data: &[u8]) -> Result<Report, ReportError> {
         Deflection::from_raw(y),
         buttons & STICK_PRESS_BIT != 0,
     );
-    Ok(Report::new(stick, layout.kind))
+    Ok(Report::new(stick, layout.kind, layout.link))
+}
+
+/// The cable report that sets the rumble of both motors and nothing else.
+fn rumble_report(strength: RumbleStrength) -> [u8; RUMBLE_REPORT_SIZE] {
+    let mut report = [0u8; RUMBLE_REPORT_SIZE];
+    report[0] = RUMBLE_REPORT;
+    report[1] = RUMBLE_FLAGS;
+    report[RUMBLE_RIGHT_AT] = strength.motor_value();
+    report[RUMBLE_LEFT_AT] = strength.motor_value();
+    report
+}
+
+/// The rumble last written to the controller, and when.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RumbleWritten {
+    strength: RumbleStrength,
+    at: Instant,
+}
+
+/// Whether the wanted rumble has to be written now: when it differs from what the
+/// controller has, and again every [`RUMBLE_REFRESH`] while it is on.
+fn rumble_write_due(wanted: RumbleStrength, written: Option<RumbleWritten>, now: Instant) -> bool {
+    let on = wanted.motor_value() != 0;
+    match written {
+        // Nothing written yet: the controller is quiet, so only "on" needs writing.
+        None => on,
+        Some(written) => {
+            written.strength.motor_value() != wanted.motor_value()
+                || (on && now.saturating_duration_since(written.at) >= RUMBLE_REFRESH)
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -171,6 +233,12 @@ pub struct DualSenseSource {
     /// Why the controller was found but could not be used, if that is the case.
     blocked: Option<String>,
     buffer: [u8; BUFFER_SIZE],
+    /// How the controller is connected, known from its first report on.
+    link: Option<Link>,
+    rumble_written: Option<RumbleWritten>,
+    /// Set when writing the rumble failed. No more tries until the controller is
+    /// connected again.
+    rumble_failed: bool,
 }
 
 impl DualSenseSource {
@@ -181,7 +249,20 @@ impl DualSenseSource {
             next_attempt: now,
             blocked: None,
             buffer: [0; BUFFER_SIZE],
+            link: None,
+            rumble_written: None,
+            rumble_failed: false,
         }
+    }
+
+    /// Forgets the controller and everything known about it.
+    fn let_go(&mut self, now: Instant) {
+        self.device = None;
+        self.next_attempt = now + RETRY;
+        self.blocked = None;
+        self.link = None;
+        self.rumble_written = None;
+        self.rumble_failed = false;
     }
 
     fn open(&mut self) -> Result<HidDevice, DualSenseError> {
@@ -247,16 +328,52 @@ impl StickSource for DualSenseSource {
         };
 
         match read_newest(device, &mut self.buffer) {
-            Ok(Some(report)) => ControllerPoll::Report(report),
+            Ok(Some(report)) => {
+                self.link = Some(report.link());
+                ControllerPoll::Report(report)
+            }
             Ok(None) => ControllerPoll::Idle,
             Err(_) => {
                 // The usual cause is that the controller was unplugged or switched off.
                 // The next attempt to open it tells whether it is gone or blocked.
-                self.device = None;
-                self.next_attempt = now + RETRY;
-                self.blocked = None;
+                self.let_go(now);
                 ControllerPoll::Missing
             }
+        }
+    }
+
+    fn rumble(&mut self, strength: RumbleStrength, now: Instant) {
+        let Some(device) = self.device.as_ref() else {
+            return;
+        };
+        match self.link {
+            Some(Link::Cable) => {}
+            // Writing to the controller over Bluetooth could change how it reports,
+            // and the sim reads it too. So there is no rumble there.
+            Some(Link::Bluetooth) => return,
+            None => return,
+        }
+        if self.rumble_failed || !rumble_write_due(strength, self.rumble_written, now) {
+            return;
+        }
+        match device.write(&rumble_report(strength)) {
+            Ok(_) => self.rumble_written = Some(RumbleWritten { strength, at: now }),
+            Err(_) => self.rumble_failed = true,
+        }
+    }
+}
+
+impl Drop for DualSenseSource {
+    /// A rumble that is on would run on after the program has closed, so it is
+    /// switched off here.
+    fn drop(&mut self) {
+        let (Some(device), Some(written)) = (self.device.as_ref(), self.rumble_written) else {
+            return;
+        };
+        if written.strength.motor_value() != 0 {
+            // If this fails the controller is gone or unreachable, and nothing more
+            // can be done from here.
+            let _ = device.write(&rumble_report(RumbleStrength::OFF));
         }
     }
 }
@@ -382,5 +499,91 @@ mod tests {
         assert!(is_dualsense(0x054C, 0x0DF2));
         assert!(!is_dualsense(0x054C, 0x09CC));
         assert!(!is_dualsense(0x045E, 0x0CE6));
+    }
+
+    #[test]
+    fn the_report_tells_cable_from_bluetooth() {
+        let cable = raw(REPORT_STANDARD, 64, &CABLE_FULL);
+        let bluetooth_full = raw(REPORT_BLUETOOTH_FULL, 78, &BLUETOOTH_FULL);
+        let bluetooth_short = raw(REPORT_STANDARD, 10, &BLUETOOTH_SHORT);
+        let bluetooth_padded = raw(REPORT_STANDARD, 78, &BLUETOOTH_SHORT);
+
+        let link = |data: &[u8]| parse_report(data).map(Report::link);
+
+        assert_eq!(link(&cable), Ok(Link::Cable));
+        assert_eq!(link(&bluetooth_full), Ok(Link::Bluetooth));
+        assert_eq!(link(&bluetooth_short), Ok(Link::Bluetooth));
+        assert_eq!(link(&bluetooth_padded), Ok(Link::Bluetooth));
+    }
+
+    #[test]
+    fn the_rumble_report_sets_both_motors_and_nothing_else() {
+        let report = rumble_report(RumbleStrength::from_percent(50.0));
+
+        assert_eq!(report.len(), 63);
+        assert_eq!(report[0], 0x02);
+        assert_eq!(report[1], 0x03);
+        assert_eq!(report[3], 128);
+        assert_eq!(report[4], 128);
+        let others = report
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| ![0, 1, 3, 4].contains(index))
+            .all(|(_, byte)| *byte == 0);
+        assert!(others);
+    }
+
+    #[test]
+    fn the_rumble_stop_report_has_both_motors_at_zero() {
+        let report = rumble_report(RumbleStrength::OFF);
+
+        assert_eq!(report[1], 0x03);
+        assert_eq!(report[3], 0);
+        assert_eq!(report[4], 0);
+    }
+
+    #[test]
+    fn rumble_is_written_when_it_changes() {
+        let now = Instant::now();
+        let half = RumbleStrength::from_percent(50.0);
+        let full = RumbleStrength::from_percent(100.0);
+        let written_half = Some(RumbleWritten {
+            strength: half,
+            at: now,
+        });
+
+        // A quiet controller needs no "off".
+        assert!(!rumble_write_due(RumbleStrength::OFF, None, now));
+        assert!(rumble_write_due(half, None, now));
+        assert!(!rumble_write_due(half, written_half, now));
+        assert!(rumble_write_due(full, written_half, now));
+        assert!(rumble_write_due(RumbleStrength::OFF, written_half, now));
+    }
+
+    #[test]
+    fn rumble_that_is_on_is_written_again_after_a_while() {
+        let start = Instant::now();
+        let half = RumbleStrength::from_percent(50.0);
+        let written_half = Some(RumbleWritten {
+            strength: half,
+            at: start,
+        });
+        let written_off = Some(RumbleWritten {
+            strength: RumbleStrength::OFF,
+            at: start,
+        });
+
+        assert!(!rumble_write_due(
+            half,
+            written_half,
+            start + Duration::from_millis(400)
+        ));
+        assert!(rumble_write_due(half, written_half, start + RUMBLE_REFRESH));
+        // A rumble that is off stays off without being written again.
+        assert!(!rumble_write_due(
+            RumbleStrength::OFF,
+            written_off,
+            start + Duration::from_secs(60)
+        ));
     }
 }

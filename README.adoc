@@ -4,17 +4,28 @@ The left stick of a PS5 controller sets the turning *speed* of the yoke in
 Microsoft Flight Simulator 2024, instead of its position.
 
 * A small push turns the yoke slowly, a full push turns it fast.
-* Letting go leaves the yoke where it is.
-* Pressing the stick down puts roll and pitch back to neutral.
+* Let go and the air pushes the yoke back to neutral: fast at high airspeed, slowly
+  near the stall, not at all standing on the ground.
+* Pressing the stick down puts roll and pitch back to neutral at once.
+* While the autopilot is on, the stick is ignored.
+* At the stall warning the controller rumbles.
 * Works for roll (left/right) and pitch (forward/back).
 
 It is a small Windows program that runs next to the sim. It changes nothing inside
 the sim or the aircraft. It feeds the sim's two regular axis inputs for ailerons and
 elevator, so it works with every airplane that listens to those.
 
+== Download
+
+https://github.com/MichaelJendryke/stick2yoke/releases/latest/download/stick2yoke.exe[stick2yoke.exe],
+the newest release.
+
+The program is not signed. Windows may show "Windows protected your PC" when a
+downloaded program is started for the first time: "More info", then "Run anyway".
+
 == Set up, once
 
-. Copy `stick2yoke.exe` to the PC the sim runs on.
+. Put `stick2yoke.exe` on the PC the sim runs on.
 . Install the sim's free developer kit. In MSFS 2024: Settings, General, Developers,
   switch Developer Mode on. Then in the bar at the top: Help, SDK Installer (Core).
   Run the installer it downloads. +
@@ -29,15 +40,25 @@ elevator, so it works with every airplane that listens to those.
 
 Start `stick2yoke.exe`, then fly. The window shows:
 
-image::docs/window.png[The stick2yoke window,500]
+image::docs/window.png[The stick2yoke window,520]
 
 Controller, Simulator:: whether each one is connected, and if not, why.
+Airspeed, Autopilot:: what the program reads from the sim. "Not known" means the sim
+  sends nothing, as in the menus.
 Speed at full stick:: how fast the yoke turns with the stick fully pushed.
   100 % per second takes the yoke from neutral to its stop in one second.
 Reverse:: tick it if an axis moves the wrong way.
-Turning now:: a live bar of the current turning speed.
+Turning now:: a live bar of how fast the yoke really moves, the return included.
 Dead zone:: how much of the stick travel around rest is ignored. Raise it if the
   yoke creeps with the stick at rest.
+Return at 150 knots:: how strongly the air pushes the yoke back. 100 % per second
+  means a fully deflected yoke starts back at that speed at 150 knots and is half way
+  back after 0.7 seconds. The push grows with the square of the airspeed. 0 switches
+  the return off: the yoke then stays where it is put.
+Autopilot:: ignore the stick while the autopilot is on. When it comes on, the yoke
+  goes to neutral.
+Stall rumble:: how strongly the controller rumbles at the stall warning in the air.
+  0 switches it off. Works by cable only.
 Yoke position:: where the program holds the yoke.
 
 The settings are remembered. If no window appears, look for
@@ -46,9 +67,20 @@ The settings are remembered. If no window appears, look for
 The program starts with the yoke at neutral and sends nothing to the sim until the
 stick is moved or pressed.
 
+=== Flying with the return
+
+Holding the stick, your push and the air balance, and the yoke settles. The same push
+gives less yoke the faster the aircraft flies, as the controls of a real aircraft get
+heavier with speed. To keep the nose where it is without holding the stick, trim.
+
 == Build
 
-On Linux, with `nix` installed:
+Every push to `master` is tested and built by GitHub
+(`.github/workflows/release.yml`). If the version in `Cargo.toml` has no release yet,
+the Windows program is published as release `v<version>`. So a new release needs a
+new version number.
+
+To build here, on Linux with `nix` installed:
 
 ----
 rustup target add x86_64-pc-windows-gnu
@@ -73,11 +105,14 @@ cargo run
 == Notes
 
 The program is built on Linux for Windows and has been flown with MSFS 2024 on a PC
-with a PS5 controller. The maths, the decoding of the controller's reports and the
-loop are covered by tests.
+with a PS5 controller. The maths, the decoding of the controller's reports and of the
+sim's answers, and the loop are covered by tests.
 
 The sim's documentation does not say which sign means left or nose-up for the two
 axis inputs. The default follows the documented position values. If an axis is
 mirrored, tick Reverse.
+
+An add-on aircraft with an autopilot of its own may not tell the sim that it is on.
+The Autopilot line in the window shows what the program sees.
 
 `SimConnect.dll` is not part of this repository. It comes with the sim's developer kit.
