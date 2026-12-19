@@ -4,12 +4,14 @@
 //! - [`rate`]: the maths, from stick deflection to yoke position
 //! - [`dualsense`]: reading the PS5 controller
 //! - [`simlink`]: sending the yoke position to the simulator
+//! - [`levers`]: the power and propeller levers on the right stick
 //! - [`look`] and [`mouse`]: the camera that follows the mouse (experimental)
 //! - [`control`]: the background loop that ties them together
 //! - [`ui`]: the window
 
 pub mod control;
 pub mod dualsense;
+pub mod levers;
 pub mod look;
 pub mod mouse;
 pub mod rate;

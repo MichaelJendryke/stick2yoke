@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use hidapi::{HidApi, HidDevice, HidError};
 
 use crate::control::{ControllerPoll, StickSource};
+use crate::levers::LeverInput;
 use crate::rate::{Deflection, RumbleStrength, Stick};
 
 const SONY_VENDOR_ID: u16 = 0x054C;
@@ -24,6 +25,11 @@ const REPORT_BLUETOOTH_FULL: u8 = 0x31;
 const SHORT_REPORT_LENGTHS: [usize; 2] = [10, 78];
 /// Bit of the left stick press in its button byte.
 const STICK_PRESS_BIT: u8 = 0x40;
+/// Bit of R1 in the same byte.
+const R1_BIT: u8 = 0x02;
+/// The right stick's two bytes follow the left stick's two: its forward/back byte
+/// sits this many bytes after the left stick's.
+const RIGHT_STICK_AFTER_LEFT: usize = 2;
 
 /// How long to wait before looking for the controller again.
 const RETRY: Duration = Duration::from_secs(1);
@@ -71,11 +77,29 @@ pub struct Report {
     stick: Stick,
     kind: ReportKind,
     link: Link,
+    levers: LeverInput,
 }
 
 impl Report {
     pub fn new(stick: Stick, kind: ReportKind, link: Link) -> Self {
-        Self { stick, kind, link }
+        Self {
+            stick,
+            kind,
+            link,
+            levers: LeverInput::REST,
+        }
+    }
+
+    /// The same report with what the right stick and R1 say for the levers.
+    #[must_use]
+    pub fn with_levers(mut self, levers: LeverInput) -> Self {
+        self.levers = levers;
+        self
+    }
+
+    /// What the right stick and R1 say for the levers.
+    pub fn levers(self) -> LeverInput {
+        self.levers
     }
 
     pub fn stick(self) -> Stick {
@@ -148,13 +172,20 @@ pub fn parse_report(data: &[u8]) -> Result<Report, ReportError> {
     let x = *data.get(layout.x).ok_or(too_short)?;
     let y = *data.get(layout.y).ok_or(too_short)?;
     let buttons = *data.get(layout.buttons).ok_or(too_short)?;
+    let right_y = *data
+        .get(layout.y + RIGHT_STICK_AFTER_LEFT)
+        .ok_or(too_short)?;
 
     let stick = Stick::new(
         Deflection::from_raw(x),
         Deflection::from_raw(y),
         buttons & STICK_PRESS_BIT != 0,
     );
-    Ok(Report::new(stick, layout.kind, layout.link))
+    // The byte counts from fully forward (0) to fully back (255). For the levers
+    // forward is the positive direction.
+    let forward = Deflection::new(-Deflection::from_raw(right_y).value());
+    let levers = LeverInput::new(forward, buttons & R1_BIT != 0);
+    Ok(Report::new(stick, layout.kind, layout.link).with_levers(levers))
 }
 
 /// The cable report that sets the rumble of both motors and nothing else.
@@ -388,6 +419,7 @@ mod tests {
         data[0] = number;
         data[layout.x] = 128;
         data[layout.y] = 128;
+        data[layout.y + RIGHT_STICK_AFTER_LEFT] = 128;
         data
     }
 
@@ -499,6 +531,49 @@ mod tests {
         assert!(is_dualsense(0x054C, 0x0DF2));
         assert!(!is_dualsense(0x054C, 0x09CC));
         assert!(!is_dualsense(0x045E, 0x0CE6));
+    }
+
+    #[test]
+    fn decodes_the_right_stick_and_r1_in_every_report_kind() {
+        // The right stick's forward/back byte: cable 4, Bluetooth full 5, short 4.
+        // R1 shares the byte of the left stick press: cable 9, Bluetooth full 10, short 6.
+        let mut cable = raw(REPORT_STANDARD, 64, &CABLE_FULL);
+        cable[4] = 0;
+        cable[9] = R1_BIT;
+        let mut bluetooth_full = raw(REPORT_BLUETOOTH_FULL, 78, &BLUETOOTH_FULL);
+        bluetooth_full[5] = 0;
+        bluetooth_full[10] = R1_BIT;
+        let mut bluetooth_short = raw(REPORT_STANDARD, 10, &BLUETOOTH_SHORT);
+        bluetooth_short[4] = 0;
+        bluetooth_short[6] = R1_BIT;
+
+        for data in [&cable, &bluetooth_full, &bluetooth_short] {
+            let report = parse_report(data).expect("a valid report");
+            // Byte 0 is the stick fully forward.
+            assert_eq!(report.levers().push().value(), 1.0);
+            assert!(report.levers().r1_held());
+            assert!(!report.stick().pressed());
+            assert_eq!(report.stick().y(), Deflection::REST);
+        }
+    }
+
+    #[test]
+    fn the_right_stick_pulled_back_is_negative_and_at_rest_zero() {
+        let mut back = raw(REPORT_STANDARD, 64, &CABLE_FULL);
+        back[4] = 255;
+        let mut rest = raw(REPORT_STANDARD, 64, &CABLE_FULL);
+        rest[4] = 128;
+        // The left stick press is not R1.
+        rest[9] = STICK_PRESS_BIT;
+
+        let back = parse_report(&back).expect("a 64 byte cable report is valid");
+        let rest = parse_report(&rest).expect("a 64 byte cable report is valid");
+
+        assert_eq!(back.levers().push().value(), -1.0);
+        assert!(!back.levers().r1_held());
+        assert_eq!(rest.levers().push(), Deflection::REST);
+        assert!(!rest.levers().r1_held());
+        assert!(rest.stick().pressed());
     }
 
     #[test]

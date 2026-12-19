@@ -11,6 +11,7 @@ use eframe::egui;
 
 use crate::control::{ControllerState, Shared, Status};
 use crate::dualsense::Link;
+use crate::levers::{LeverReadings, LeverSettings, LeverSpeed, LeverStatus};
 use crate::look::{LookStatus, MouseLookSettings, Sensitivity};
 use crate::rate::{
     AxisSettings, DeadZone, MaxSpeed, ReturnStrength, RumbleStrength, Settings, TurnSpeed, Yoke,
@@ -76,34 +77,41 @@ impl eframe::App for App {
 }
 
 /// Draws the whole content of the window: the status, the settings and the live view.
+/// The content scrolls when the window is smaller than it.
 pub fn draw(ui: &mut egui::Ui, status: &Status, settings: &mut Settings, loop_stopped: bool) {
     egui::CentralPanel::default().show(ui, |ui| {
-        // Sliders as wide as the speed bars below them.
-        ui.spacing_mut().slider_width = BAR_SIZE.x;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Sliders as wide as the speed bars below them.
+                ui.spacing_mut().slider_width = BAR_SIZE.x;
 
-        status_rows(ui, status, loop_stopped);
-        ui.separator();
-        axis_controls(
-            ui,
-            "Roll",
-            &mut settings.roll,
-            status.turn().roll(),
-            &ROLL_WORDS,
-        );
-        ui.separator();
-        axis_controls(
-            ui,
-            "Pitch",
-            &mut settings.pitch,
-            status.turn().pitch(),
-            &PITCH_WORDS,
-        );
-        ui.separator();
-        feel_controls(ui, settings);
-        ui.separator();
-        mouse_controls(ui, &mut settings.mouse_look);
-        ui.separator();
-        yoke_view(ui, status.yoke());
+                status_rows(ui, status, loop_stopped);
+                ui.separator();
+                axis_controls(
+                    ui,
+                    "Roll",
+                    &mut settings.roll,
+                    status.turn().roll(),
+                    &ROLL_WORDS,
+                );
+                ui.separator();
+                axis_controls(
+                    ui,
+                    "Pitch",
+                    &mut settings.pitch,
+                    status.turn().pitch(),
+                    &PITCH_WORDS,
+                );
+                ui.separator();
+                feel_controls(ui, settings);
+                ui.separator();
+                lever_controls(ui, &mut settings.levers, status.lever_readings());
+                ui.separator();
+                mouse_controls(ui, &mut settings.mouse_look);
+                ui.separator();
+                yoke_view(ui, status.yoke());
+            });
     });
 }
 
@@ -224,6 +232,24 @@ fn look_text(look: &LookStatus) -> (String, Tone) {
     }
 }
 
+fn lever_text(levers: &LeverStatus) -> (String, Tone) {
+    match levers {
+        LeverStatus::Off => ("off".to_owned(), Tone::Plain),
+        LeverStatus::Waiting => ("waiting for the sim".to_owned(), Tone::Plain),
+        LeverStatus::NotInCockpit => ("only in the cockpit view".to_owned(), Tone::Plain),
+        LeverStatus::Impossible(reason) => (format!("not possible: {reason}"), Tone::Warn),
+        LeverStatus::Active => ("on the right stick".to_owned(), Tone::Good),
+    }
+}
+
+/// A lever position as the sim reports it, in whole percent.
+fn lever_percent_text(percent: Option<f32>) -> String {
+    match percent {
+        Some(percent) => format!("{percent:.0} %"),
+        None => "not known".to_owned(),
+    }
+}
+
 fn status_row(ui: &mut egui::Ui, name: &str, (text, tone): (String, Tone)) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{name}:"));
@@ -244,6 +270,7 @@ fn status_rows(ui: &mut egui::Ui, status: &Status, loop_stopped: bool) {
         "Autopilot",
         autopilot_text(status.flight(), status.standing_aside()),
     );
+    status_row(ui, "Levers", lever_text(status.levers()));
     status_row(ui, "Camera", look_text(status.look()));
     if loop_stopped {
         ui.colored_label(
@@ -334,6 +361,45 @@ fn feel_controls(ui: &mut egui::Ui, settings: &mut Settings) {
             }
             ui.weak("by cable only");
         });
+        ui.end_row();
+    });
+}
+
+/// The levers on the right stick: on or off, how fast they move, and where the sim
+/// says they are.
+fn lever_controls(ui: &mut egui::Ui, levers: &mut LeverSettings, reported: Option<LeverReadings>) {
+    ui.strong("Levers");
+    settings_grid("levers").show(ui, |ui| {
+        ui.label("Right stick");
+        ui.checkbox(
+            &mut levers.enabled,
+            "Moves the power lever, with R1 the propeller lever",
+        );
+        ui.end_row();
+
+        ui.label("Speed at full stick");
+        let mut percent = levers.speed.percent_per_second();
+        let slider = egui::Slider::new(
+            &mut percent,
+            LeverSpeed::MIN_PERCENT..=LeverSpeed::MAX_PERCENT,
+        )
+        .fixed_decimals(0)
+        .suffix(" % per second");
+        if ui.add(slider).changed() {
+            levers.speed = LeverSpeed::from_percent_per_second(percent);
+        }
+        ui.end_row();
+
+        ui.label("Power");
+        ui.label(lever_percent_text(
+            reported.map(LeverReadings::power_percent),
+        ));
+        ui.end_row();
+
+        ui.label("Propeller");
+        ui.label(lever_percent_text(
+            reported.map(LeverReadings::propeller_percent),
+        ));
         ui.end_row();
     });
 }
@@ -525,6 +591,27 @@ mod tests {
         let (text, tone) = look_text(&LookStatus::Impossible("too old".to_owned()));
         assert!(text.contains("too old"));
         assert_eq!(tone, Tone::Warn);
+    }
+
+    #[test]
+    fn every_state_of_the_lever_part_has_its_own_text() {
+        assert_eq!(
+            lever_text(&LeverStatus::Off),
+            ("off".to_owned(), Tone::Plain)
+        );
+        assert!(lever_text(&LeverStatus::Waiting).0.contains("waiting"));
+        assert!(lever_text(&LeverStatus::NotInCockpit).0.contains("cockpit"));
+        assert_eq!(lever_text(&LeverStatus::Active).1, Tone::Good);
+        let (text, tone) = lever_text(&LeverStatus::Impossible("refused".to_owned()));
+        assert!(text.contains("refused"));
+        assert_eq!(tone, Tone::Warn);
+    }
+
+    #[test]
+    fn lever_positions_are_shown_in_whole_percent_or_as_not_known() {
+        assert_eq!(lever_percent_text(Some(61.6)), "62 %");
+        assert_eq!(lever_percent_text(Some(-30.0)), "-30 %");
+        assert_eq!(lever_percent_text(None), "not known");
     }
 
     #[test]

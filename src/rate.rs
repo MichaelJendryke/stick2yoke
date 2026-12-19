@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::levers::LeverSettings;
 use crate::look::MouseLookSettings;
 
 /// Longest time one step accounts for. A stalled loop must not make the yoke jump.
@@ -436,6 +437,8 @@ pub struct Settings {
     pub stall_rumble: RumbleStrength,
     /// The camera that follows the mouse.
     pub mouse_look: MouseLookSettings,
+    /// The power and propeller levers on the right stick.
+    pub levers: LeverSettings,
     /// Which layout of the settings this is. A file without it comes from a version
     /// before 0.3.1 and counts as layout 0. See [`Settings::brought_up_to_date`].
     #[serde(default)]
@@ -475,6 +478,7 @@ impl Default for Settings {
             autopilot_stand_aside: true,
             stall_rumble: RumbleStrength::default(),
             mouse_look: MouseLookSettings::default(),
+            levers: LeverSettings::default(),
             layout: Self::LAYOUT,
         }
     }
@@ -1137,6 +1141,25 @@ mod tests {
         assert_eq!(settings.mouse_look, MouseLookSettings::default());
         // No layout number in the file: it counts as the old layout.
         assert_eq!(settings.layout, 0);
+        // And it knew nothing of the levers: that part is off.
+        assert_eq!(settings.levers, LeverSettings::default());
+        assert!(!settings.levers.enabled);
+    }
+
+    #[test]
+    fn a_settings_file_of_the_third_version_gets_the_lever_part_switched_off() {
+        // What 0.3.1 stored.
+        let stored = "(roll:(max_speed:50.0,reverse:false),pitch:(max_speed:50.0,reverse:false),\
+            dead_zone:10.0,return_strength:100.0,autopilot_stand_aside:true,stall_rumble:50.0,\
+            mouse_look:(enabled:false,sensitivity:100.0,reverse_horizontal:false,\
+            reverse_vertical:false),layout:1)";
+
+        let settings: Settings = ron::from_str(stored).expect("a 0.3 settings file must load");
+
+        assert_eq!(settings.layout, Settings::LAYOUT);
+        assert!(!settings.levers.enabled);
+        assert!(close(settings.levers.speed.percent_per_second(), 40.0));
+        assert_eq!(settings.brought_up_to_date(), settings);
     }
 
     #[test]

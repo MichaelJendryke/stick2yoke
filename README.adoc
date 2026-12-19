@@ -10,6 +10,8 @@ Microsoft Flight Simulator 2024, instead of its position.
 * While the autopilot is on, the stick is ignored.
 * At the stall warning the controller rumbles.
 * Works for roll (left/right) and pitch (forward/back).
+* The right stick moves the power lever the same way, and with R1 held the propeller
+  lever: a small push moves it slowly, a full push fast, and it stays where it is.
 * Experimental: the cockpit camera follows the mouse while the cursor stays in the
   middle for clicking.
 
@@ -37,6 +39,8 @@ downloaded program is started for the first time: "More info", then "Run anyway"
 . In the MSFS control settings, remove the two assignments of the left stick (roll
   and pitch). Otherwise the sim and the program both move the yoke. If pressing the
   left stick has an assignment in the sim, remove that too.
+. For the levers on the right stick: in the cockpit controls, remove the right
+  stick's camera assignment, and make sure R1 on its own does nothing.
 
 == Use
 
@@ -47,6 +51,7 @@ image::docs/window.png[The stick2yoke window,520]
 Controller, Simulator:: whether each one is connected, and if not, why.
 Airspeed, Autopilot:: what the program reads from the sim. "Not known" means the sim
   sends nothing, as in the menus.
+Levers:: whether the right stick moves the levers right now, and if not, why.
 Camera:: what the camera that follows the mouse is doing, and if it cannot work, why.
 Speed at full stick:: how fast the yoke turns with the stick fully pushed.
   100 % per second takes the yoke from neutral to its stop in one second.
@@ -62,6 +67,7 @@ Autopilot:: ignore the stick while the autopilot is on. When it comes on, the yo
   goes to neutral.
 Stall rumble:: how strongly the controller rumbles at the stall warning in the air.
   0 switches it off. Works by cable only.
+Levers:: the power and propeller levers on the right stick, see below.
 Mouse:: the camera that follows the mouse, see below.
 Yoke position:: where the program holds the yoke.
 
@@ -76,6 +82,33 @@ stick is moved or pressed.
 Holding the stick, your push and the air balance, and the yoke settles. The same push
 gives less yoke the faster the aircraft flies, as the controls of a real aircraft get
 heavier with speed. To keep the nose where it is without holding the stick, trim.
+
+=== The levers on the right stick
+
+The sim's default layout puts power on two buttons that move the lever in steps,
+which makes a small change hard. With this part the right stick moves the power
+lever at a speed: push it forward a little and the lever creeps forward, push it all
+the way and the lever moves fast, let go and it stays. Pull back for less power.
+Hold R1 and the right stick moves the propeller lever instead.
+
+. Tick "Moves the power lever, with R1 the propeller lever".
+. Fly from the cockpit view. In other views the right stick is left to the sim.
+
+Speed at full stick:: how fast a lever moves with the stick fully pushed, for both
+  levers. 40 % per second takes a lever from one end to the other in 2.5 seconds.
+Power, Propeller:: where the sim says the levers are.
+
+The program reads the lever positions from the sim. While the stick rests, a lever
+is where the sim says it is, so a change made with the sim's own buttons or with the
+mouse is taken over, and the next push carries on from there.
+
+Reverse thrust is not touched: the right stick takes the power lever down to 0 % and
+no further. While the lever is in its reverse range, pulling back does nothing and
+pushing forward brings it out.
+
+On an aircraft with a ground range at the bottom of the power lever, such as the
+Black Square TBM 850 with its lowest 15 %, there is no stop at flight idle: watch the
+lever or the torque when pulling back on the ground.
 
 === The camera that follows the mouse (experimental)
 

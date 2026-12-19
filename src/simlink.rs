@@ -6,6 +6,9 @@
 //!   and `AXIS_ELEVATOR_SET`, the same two a joystick assignment feeds.
 //! - Four values come back every drawn frame: airspeed, autopilot on, stall warning,
 //!   on ground.
+//! - For the levers on the right stick: the power and propeller lever positions come
+//!   back every frame and are set through `THROTTLE_SET` and `PROP_PITCH1_SET` to
+//!   `PROP_PITCH4_SET`. The sim's camera state says whether the cockpit is shown.
 //! - For the camera that follows the mouse: the sim's add-on camera is taken, placed
 //!   and handed back. Those functions are newer and marked as beta by the sim's
 //!   makers, so they are looked up on their own. Without them the rest still works.
@@ -122,6 +125,7 @@ pub enum SimLinkError {
 #[cfg(any(windows, test))]
 mod message {
     use super::SimReadings;
+    use crate::levers::LeverReadings;
     use crate::look::{CAMERA_BLOCK_SIZE, CameraLink, CameraSeat};
     use crate::rate::Airspeed;
 
@@ -165,6 +169,8 @@ mod message {
     pub const READINGS_REQUEST: u32 = 1;
     /// The number this program gives its request for the sim's camera state.
     pub const CAMERA_STATE_REQUEST: u32 = 2;
+    /// The number this program gives its request for the lever positions.
+    pub const LEVERS_REQUEST: u32 = 3;
     /// `SIMCONNECT_EXCEPTION_CAMERA_API`: the sim refuses something about the camera.
     pub const COMPLAINT_CAMERA: u32 = 46;
 
@@ -179,6 +185,8 @@ mod message {
         Readings(SimReadings),
         /// Which of its cameras the sim shows (2 is the cockpit).
         CameraState(i32),
+        /// Where the power and propeller levers are.
+        Levers(LeverReadings),
         /// Where the sim's camera sits, the answer to a question.
         CameraSeat(CameraSeat),
         /// Who has the add-on camera.
@@ -216,11 +224,20 @@ mod message {
         ))
     }
 
+    /// The lever positions arrive as two 64-bit numbers in percent: power, propeller.
+    fn decode_levers(bytes: &[u8]) -> Option<LeverReadings> {
+        let power = f64_at(bytes, VALUES_AT)?;
+        let propeller = f64_at(bytes, VALUES_AT + 8)?;
+        // Percentages fit an f32 with room to spare.
+        Some(LeverReadings::new(power as f32, propeller as f32))
+    }
+
     fn decode_values(bytes: &[u8]) -> Option<Message> {
         match u32_at(bytes, REQUEST_AT)? {
             READINGS_REQUEST => decode_readings(bytes).map(Message::Readings),
             // The camera state arrives as one 32-bit number.
             CAMERA_STATE_REQUEST => i32_at(bytes, VALUES_AT).map(Message::CameraState),
+            LEVERS_REQUEST => decode_levers(bytes).map(Message::Levers),
             _ => None,
         }
     }
@@ -274,6 +291,7 @@ mod windows {
     use super::message::{self, Message};
     use super::{SimLinkError, SimReadings, SimState};
     use crate::control::Simulator;
+    use crate::levers::{Lever, LeverReadings, SimLeverValue};
     use crate::look::{CAMERA_BLOCK_PARTS, CAMERA_BLOCK_SIZE, CameraLink, CameraSeat};
     use crate::rate::{SimAxes, SimAxisValue};
 
@@ -302,6 +320,26 @@ mod windows {
     ];
     /// The number this program gives its set of flight values.
     const VALUES_DEFINITION: u32 = 1;
+
+    /// The input that sets the power lever of all engines, and the number this
+    /// program picks for it.
+    const POWER_INPUT: (u32, &CStr, &str) = (3, c"THROTTLE_SET", "THROTTLE_SET");
+    /// The inputs that set the propeller lever, one per engine. The input for all
+    /// engines at once is not used: the documentation is unclear about its values.
+    const PROPELLER_INPUTS: [(u32, &CStr, &str); 4] = [
+        (4, c"PROP_PITCH1_SET", "PROP_PITCH1_SET"),
+        (5, c"PROP_PITCH2_SET", "PROP_PITCH2_SET"),
+        (6, c"PROP_PITCH3_SET", "PROP_PITCH3_SET"),
+        (7, c"PROP_PITCH4_SET", "PROP_PITCH4_SET"),
+    ];
+    /// The lever positions read from the sim, of the first engine, in percent. The
+    /// order is the order `message::decode` reads them in.
+    const LEVER_VALUES: [(&CStr, &CStr); 2] = [
+        (c"GENERAL ENG THROTTLE LEVER POSITION:1", c"percent"),
+        (c"GENERAL ENG PROPELLER LEVER POSITION:1", c"percent"),
+    ];
+    /// The number this program gives its set of lever positions.
+    const LEVERS_DEFINITION: u32 = 3;
     /// The number this program gives the sim's camera state, which it reads and writes.
     const CAMERA_STATE_DEFINITION: u32 = 2;
     const CAMERA_STATE_VALUE: &CStr = c"CAMERA STATE";
@@ -324,8 +362,6 @@ mod windows {
     const UNUSED: u32 = u32::MAX;
     /// `SIMCONNECT_PERIOD_VISUAL_FRAME`: send the values every drawn frame.
     const PERIOD_VISUAL_FRAME: u32 = 2;
-    /// `SIMCONNECT_PERIOD_SECOND`: send the values once a second.
-    const PERIOD_SECOND: u32 = 4;
     /// `SIMCONNECT_POSITION_REFERENTIAL_EYEPOINT`: measured from the pilot's eye point.
     const REFERENCE_EYE_POINT: u32 = 3;
     /// `SIMCONNECT_CAMERA_FLAG_INTERACTION`: clicking in the cockpit stays possible.
@@ -739,14 +775,11 @@ mod windows {
             Ok(())
         }
 
-        /// Sets up what the camera that follows the mouse needs: the sim's camera
-        /// state once a second, and word of who has the add-on camera. This is kept
-        /// apart from the flight values, so trouble here cannot disturb them.
-        fn prepare_camera(
-            &self,
-            connection: &Connection,
-            camera: &CameraFunctions,
-        ) -> Result<(), String> {
+        /// Asks the sim to say every frame which of its cameras it shows. The levers
+        /// need this to know the cockpit view without delay, the camera that follows
+        /// the mouse to give the cockpit view back. Kept apart from the flight values,
+        /// so trouble here cannot disturb them.
+        fn ask_for_view(&self, connection: &Connection) -> Result<(), String> {
             let code = self.add_value(
                 connection,
                 CAMERA_STATE_DEFINITION,
@@ -760,15 +793,54 @@ mod windows {
                 connection,
                 message::CAMERA_STATE_REQUEST,
                 CAMERA_STATE_DEFINITION,
-                PERIOD_SECOND,
+                PERIOD_VISUAL_FRAME,
             );
             if code < 0 {
                 return Err(failed("the request for the camera state", code));
             }
+            Ok(())
+        }
+
+        /// Asks the sim for word of who has the add-on camera.
+        fn prepare_camera(
+            &self,
+            connection: &Connection,
+            camera: &CameraFunctions,
+        ) -> Result<(), String> {
             // SAFETY: the handle is an open connection.
             let code = unsafe { (camera.subscribe_status)(connection.handle) };
             if code < 0 {
                 return Err(failed("the request for camera news", code));
+            }
+            Ok(())
+        }
+
+        /// Sets up the levers: names the inputs that set them, and asks the sim to
+        /// send their positions every frame. Kept apart from the yoke's inputs and the
+        /// flight values, so trouble here cannot disturb them.
+        fn prepare_levers(&self, connection: &Connection) -> Result<(), String> {
+            for (id, input, name) in std::iter::once(POWER_INPUT).chain(PROPELLER_INPUTS) {
+                // SAFETY: the handle is an open connection; the input name is a C
+                // string that outlives the call.
+                let code = unsafe { (self.map_input)(connection.handle, id, input.as_ptr()) };
+                if code < 0 {
+                    return Err(failed(&format!("the input {name}"), code));
+                }
+            }
+            for value in LEVER_VALUES {
+                let code = self.add_value(connection, LEVERS_DEFINITION, value, DATATYPE_FLOAT64);
+                if code < 0 {
+                    return Err(failed("a lever position value", code));
+                }
+            }
+            let code = self.request_values(
+                connection,
+                message::LEVERS_REQUEST,
+                LEVERS_DEFINITION,
+                PERIOD_VISUAL_FRAME,
+            );
+            if code < 0 {
+                return Err(failed("the request for the lever positions", code));
             }
             Ok(())
         }
@@ -780,14 +852,15 @@ mod windows {
             let _ = unsafe { (self.close)(connection.handle) };
         }
 
+        /// Sends one value for one of the named inputs.
         fn send_one(
             &self,
             connection: &Connection,
             id: u32,
-            value: SimAxisValue,
+            value: i32,
         ) -> Result<(), SimLinkError> {
             // The sim takes the signed value in an unsigned field, bit for bit.
-            let data = value.get() as u32;
+            let data = value as u32;
             // SAFETY: the handle is an open connection; all other arguments are plain numbers.
             let code = unsafe {
                 (self.transmit)(
@@ -806,8 +879,26 @@ mod windows {
         }
 
         fn send(&self, connection: &Connection, axes: SimAxes) -> Result<(), SimLinkError> {
-            self.send_one(connection, AILERONS_ID, axes.ailerons())?;
-            self.send_one(connection, ELEVATOR_ID, axes.elevator())
+            let (ailerons, elevator): (SimAxisValue, SimAxisValue) =
+                (axes.ailerons(), axes.elevator());
+            self.send_one(connection, AILERONS_ID, ailerons.get())?;
+            self.send_one(connection, ELEVATOR_ID, elevator.get())
+        }
+
+        /// Sets a lever: the power lever of all engines at once, the propeller lever
+        /// engine by engine.
+        fn send_lever(
+            &self,
+            connection: &Connection,
+            lever: Lever,
+            value: SimLeverValue,
+        ) -> Result<(), SimLinkError> {
+            match lever {
+                Lever::Power => self.send_one(connection, POWER_INPUT.0, value.get()),
+                Lever::Propeller => PROPELLER_INPUTS
+                    .iter()
+                    .try_for_each(|(id, _, _)| self.send_one(connection, *id, value.get())),
+            }
         }
 
         /// Reads the messages the sim has sent since the last round and hands each to
@@ -846,6 +937,10 @@ mod windows {
         state: SimState,
         /// The newest values from the sim and when they came.
         readings: Option<(SimReadings, Instant)>,
+        /// The newest lever positions from the sim and when they came.
+        levers: Option<(LeverReadings, Instant)>,
+        /// Why the levers cannot be used on this connection, if so.
+        lever_trouble: Option<String>,
         camera: CameraSide,
     }
 
@@ -857,6 +952,8 @@ mod windows {
                 next_attempt: now,
                 state: SimState::Waiting("starting".to_owned()),
                 readings: None,
+                levers: None,
+                lever_trouble: None,
                 camera: CameraSide::default(),
             }
         }
@@ -868,6 +965,8 @@ mod windows {
             self.next_attempt = now + RETRY;
             self.state = SimState::Waiting(reason);
             self.readings = None;
+            self.levers = None;
+            self.lever_trouble = None;
             self.camera = CameraSide::default();
         }
 
@@ -882,9 +981,19 @@ mod windows {
             };
             match library.connect() {
                 Ok(connection) => {
+                    // The extras are set up one by one. Trouble with one of them is
+                    // kept with that part and does not end the connection.
+                    let view = library.ask_for_view(&connection);
+                    self.levers = None;
+                    self.lever_trouble = view
+                        .clone()
+                        .and_then(|()| library.prepare_levers(&connection))
+                        .err();
                     self.camera = CameraSide::default();
                     if let Some(camera) = &library.camera {
-                        self.camera.broken = library.prepare_camera(&connection, camera).err();
+                        self.camera.broken = view
+                            .and_then(|()| library.prepare_camera(&connection, camera))
+                            .err();
                     }
                     self.connection = Some(connection);
                     SimState::Connected { complaint: None }
@@ -895,11 +1004,12 @@ mod windows {
 
         /// Forgets values the sim has not renewed for a while.
         fn expire_readings(&mut self, now: Instant) {
-            let stale = self
-                .readings
-                .is_some_and(|(_, at)| now.saturating_duration_since(at) > READINGS_VALID);
-            if stale {
+            let old = |at: Instant| now.saturating_duration_since(at) > READINGS_VALID;
+            if self.readings.is_some_and(|(_, at)| old(at)) {
                 self.readings = None;
+            }
+            if self.levers.is_some_and(|(_, at)| old(at)) {
+                self.levers = None;
             }
         }
 
@@ -913,8 +1023,12 @@ mod windows {
     impl Simulator for SimLink {
         fn maintain(&mut self, now: Instant) -> SimState {
             if let (Some(library), Some(connection)) = (&self.library, &self.connection) {
-                let (state, readings, camera) =
-                    (&mut self.state, &mut self.readings, &mut self.camera);
+                let (state, readings, levers, camera) = (
+                    &mut self.state,
+                    &mut self.readings,
+                    &mut self.levers,
+                    &mut self.camera,
+                );
                 let closing = library.read_messages(connection, &mut |message| match message {
                     // Handled by `read_messages` itself.
                     Message::Quit => {}
@@ -932,6 +1046,7 @@ mod windows {
                         };
                     }
                     Message::Readings(newest) => *readings = Some((newest, now)),
+                    Message::Levers(newest) => *levers = Some((newest, now)),
                     Message::CameraState(number) => camera.state = Some(number),
                     Message::CameraSeat(seat) => {
                         // Only the answer to the question asked when starting counts.
@@ -981,6 +1096,34 @@ mod windows {
 
         fn readings(&self) -> Option<SimReadings> {
             self.readings.map(|(readings, _)| readings)
+        }
+
+        fn lever_readings(&self) -> Option<LeverReadings> {
+            self.levers.map(|(levers, _)| levers)
+        }
+
+        fn cockpit_view(&self) -> Option<bool> {
+            self.camera.state.map(|state| state == CAMERA_STATE_COCKPIT)
+        }
+
+        fn lever_trouble(&self) -> Option<String> {
+            self.lever_trouble.clone()
+        }
+
+        fn send_lever(
+            &mut self,
+            lever: Lever,
+            value: SimLeverValue,
+            now: Instant,
+        ) -> Result<(), SimLinkError> {
+            let (Some(library), Some(connection)) = (&self.library, &self.connection) else {
+                return Err(SimLinkError::NotConnected);
+            };
+            let result = library.send_lever(connection, lever, value);
+            if let Err(error) = &result {
+                self.drop_connection(now, error.to_string());
+            }
+            result
         }
 
         fn camera_link(&self) -> CameraLink {
@@ -1084,9 +1227,10 @@ mod other {
 #[cfg(test)]
 mod tests {
     use super::message::{
-        CAMERA_STATE_REQUEST, COMPLAINT_CAMERA, Message, READINGS_REQUEST, decode,
+        CAMERA_STATE_REQUEST, COMPLAINT_CAMERA, LEVERS_REQUEST, Message, READINGS_REQUEST, decode,
     };
     use super::*;
+    use crate::levers::LeverReadings;
     use crate::look::{CameraLink, CameraSeat, MouseLookSettings, ViewDirection, camera_block};
 
     /// A message as the sim sends it: size, version, message number, then the body.
@@ -1240,6 +1384,23 @@ mod tests {
 
         assert_eq!(decode(&message(8, &cockpit)), Message::CameraState(2));
         assert_eq!(decode(&message(8, &cut)), Message::Other);
+    }
+
+    #[test]
+    fn decodes_the_lever_positions() {
+        let levers = values_message(LEVERS_REQUEST, &[62.5, 100.0]);
+        let in_reverse = values_message(LEVERS_REQUEST, &[-30.0, 0.0]);
+        let cut = values_message(LEVERS_REQUEST, &[62.5]);
+
+        assert_eq!(
+            decode(&levers),
+            Message::Levers(LeverReadings::new(62.5, 100.0))
+        );
+        assert_eq!(
+            decode(&in_reverse),
+            Message::Levers(LeverReadings::new(-30.0, 0.0))
+        );
+        assert_eq!(decode(&cut), Message::Other);
     }
 
     #[test]

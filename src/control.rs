@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::dualsense::{DualSenseSource, Link, Report, ReportKind};
+use crate::levers::{Lever, LeverInput, LeverReadings, LeverStatus, Levers, SimLeverValue};
 use crate::look::{CAMERA_BLOCK_SIZE, CameraLink, CameraSeat, LookStatus, MouseLook};
 use crate::mouse::{Pointer, SystemPointer};
 use crate::rate::{RumbleStrength, Settings, SimAxes, Stick, Turn, Yoke, YokeEngine};
@@ -78,6 +79,34 @@ pub trait Simulator {
 
     /// Hands the add-on camera back.
     fn stop_camera(&mut self) {}
+
+    // The power and propeller levers. A sim that does not report them, as on systems
+    // other than Windows, keeps these as they are.
+
+    /// Where the sim says the levers are. `None` while that is not known.
+    fn lever_readings(&self) -> Option<LeverReadings> {
+        None
+    }
+
+    /// Whether the sim shows the cockpit view. `None` while that is not known.
+    fn cockpit_view(&self) -> Option<bool> {
+        None
+    }
+
+    /// Why the levers cannot be set, if the sim refused their inputs.
+    fn lever_trouble(&self) -> Option<String> {
+        None
+    }
+
+    /// Sets a lever. On failure the link is dropped and built up again.
+    fn send_lever(
+        &mut self,
+        _lever: Lever,
+        _value: SimLeverValue,
+        _now: Instant,
+    ) -> Result<(), SimLinkError> {
+        Err(SimLinkError::NotConnected)
+    }
 }
 
 /// State of the controller, shown in the window.
@@ -108,6 +137,8 @@ pub struct Status {
     flight: Option<SimReadings>,
     motion: Motion,
     look: LookStatus,
+    levers: LeverStatus,
+    lever_readings: Option<LeverReadings>,
 }
 
 impl Status {
@@ -124,7 +155,28 @@ impl Status {
             flight,
             motion,
             look,
+            levers: LeverStatus::Off,
+            lever_readings: None,
         }
+    }
+
+    /// The same status with what the lever part is doing and where the sim says the
+    /// levers are.
+    #[must_use]
+    pub fn with_levers(mut self, levers: LeverStatus, readings: Option<LeverReadings>) -> Self {
+        self.levers = levers;
+        self.lever_readings = readings;
+        self
+    }
+
+    /// What the lever part is doing.
+    pub fn levers(&self) -> &LeverStatus {
+        &self.levers
+    }
+
+    /// Where the sim says the levers are. `None` while that is not known.
+    pub fn lever_readings(&self) -> Option<LeverReadings> {
+        self.lever_readings
     }
 
     fn starting() -> Self {
@@ -190,14 +242,17 @@ struct LastReport {
 }
 
 /// One round after the other: stick and flight values in, yoke position out. Then,
-/// apart from that, the camera that follows the mouse.
+/// apart from that, the levers and the camera that follows the mouse.
 pub struct ControlLoop<S, M, P> {
     source: S,
     sim: M,
     pointer: P,
     engine: YokeEngine,
+    levers: Levers,
     look: MouseLook,
     stick: Stick,
+    /// What the right stick and R1 say for the levers.
+    lever_input: LeverInput,
     last_report: Option<LastReport>,
     /// The values the sim has, as far as this program knows. `None` forces a send.
     last_sent: Option<SimAxes>,
@@ -212,8 +267,10 @@ impl<S: StickSource, M: Simulator, P: Pointer> ControlLoop<S, M, P> {
             sim,
             pointer,
             engine: YokeEngine::default(),
+            levers: Levers::default(),
             look: MouseLook::default(),
             stick: Stick::REST,
+            lever_input: LeverInput::REST,
             last_report: None,
             // The sim's yoke is taken to be at neutral, so nothing is sent until the
             // stick is moved or pressed.
@@ -269,7 +326,11 @@ impl<S: StickSource, M: Simulator, P: Pointer> ControlLoop<S, M, P> {
         };
         self.source.rumble(wanted_rumble(settings, flight), now);
 
-        // The camera that follows the mouse runs after the yoke part and apart from it.
+        // The levers and the camera that follows the mouse run after the yoke part
+        // and apart from it.
+        let levers = self
+            .levers
+            .round(now, settings, self.lever_input, elapsed, &mut self.sim);
         let look = self
             .look
             .round(now, &settings.mouse_look, &mut self.sim, &mut self.pointer);
@@ -285,6 +346,7 @@ impl<S: StickSource, M: Simulator, P: Pointer> ControlLoop<S, M, P> {
             },
             look,
         )
+        .with_levers(levers, self.sim.lever_readings())
     }
 
     /// Hands back what the program holds in the sim. For when the program closes.
@@ -305,11 +367,13 @@ impl<S: StickSource, M: Simulator, P: Pointer> ControlLoop<S, M, P> {
             ControllerPoll::Idle => {
                 if self.silent_too_long(now) {
                     self.stick = Stick::REST;
+                    self.lever_input = LeverInput::REST;
                 }
                 ControllerState::Connected(self.last_report.map(|last| last.link))
             }
             ControllerPoll::Report(report) => {
                 self.stick = report.stick();
+                self.lever_input = report.levers();
                 self.last_report = Some(LastReport {
                     at: now,
                     kind: report.kind(),
@@ -322,6 +386,7 @@ impl<S: StickSource, M: Simulator, P: Pointer> ControlLoop<S, M, P> {
 
     fn forget_stick(&mut self) {
         self.stick = Stick::REST;
+        self.lever_input = LeverInput::REST;
         self.last_report = None;
     }
 
@@ -478,6 +543,9 @@ mod tests {
         camera_started: usize,
         camera_stopped: usize,
         camera_placed: usize,
+        levers: Option<LeverReadings>,
+        cockpit: Option<bool>,
+        levers_sent: Vec<(Lever, i32)>,
     }
 
     struct FakeSimLink(Rc<RefCell<FakeSim>>);
@@ -518,6 +586,24 @@ mod tests {
 
         fn stop_camera(&mut self) {
             self.0.borrow_mut().camera_stopped += 1;
+        }
+
+        fn lever_readings(&self) -> Option<LeverReadings> {
+            self.0.borrow().levers
+        }
+
+        fn cockpit_view(&self) -> Option<bool> {
+            self.0.borrow().cockpit
+        }
+
+        fn send_lever(
+            &mut self,
+            lever: Lever,
+            value: SimLeverValue,
+            _now: Instant,
+        ) -> Result<(), SimLinkError> {
+            self.0.borrow_mut().levers_sent.push((lever, value.get()));
+            Ok(())
         }
     }
 
@@ -570,6 +656,9 @@ mod tests {
                 camera_started: 0,
                 camera_stopped: 0,
                 camera_placed: 0,
+                levers: None,
+                cockpit: None,
+                levers_sent: Vec::new(),
             }));
             let now = Instant::now();
             let settings = Settings::plain(50.0);
@@ -1222,6 +1311,127 @@ mod tests {
         bench.control.shut_down();
 
         assert_eq!(bench.sim.borrow().camera_stopped, 1);
+    }
+
+    /// A report with the left stick at rest and the right stick pushed, with R1 or not.
+    fn right_stick(push: f32, r1_held: bool) -> ControllerPoll {
+        ControllerPoll::Report(
+            Report::new(Stick::REST, ReportKind::Full, Link::Cable)
+                .with_levers(LeverInput::new(Deflection::new(push), r1_held)),
+        )
+    }
+
+    /// A connected bench in the cockpit with the lever part ticked and the sim
+    /// reporting both levers.
+    fn lever_bench() -> Bench {
+        let mut bench = Bench::connected();
+        bench.settings.levers.enabled = true;
+        bench.sim.borrow_mut().levers = Some(LeverReadings::new(50.0, 100.0));
+        bench.sim.borrow_mut().cockpit = Some(true);
+        bench
+    }
+
+    #[test]
+    fn the_lever_part_is_off_unless_its_box_is_ticked() {
+        let mut bench = lever_bench();
+        bench.settings.levers.enabled = false;
+        bench.set_controller(right_stick(1.0, false));
+
+        let status = bench.run(50);
+
+        assert_eq!(status.levers(), &LeverStatus::Off);
+        assert!(bench.sim.borrow().levers_sent.is_empty());
+    }
+
+    #[test]
+    fn the_right_stick_moves_the_power_lever_and_with_r1_the_propeller_lever() {
+        let mut bench = lever_bench();
+        bench.set_controller(right_stick(1.0, false));
+        let status = bench.run(50);
+        let power_sends = bench.sim.borrow().levers_sent.len();
+
+        bench.set_controller(right_stick(-1.0, true));
+        bench.run(50);
+
+        assert_eq!(status.levers(), &LeverStatus::Active);
+        assert_eq!(
+            status.lever_readings(),
+            Some(LeverReadings::new(50.0, 100.0))
+        );
+        let sim = bench.sim.borrow();
+        assert!(power_sends > 0);
+        assert!(
+            sim.levers_sent[..power_sends]
+                .iter()
+                .all(|(lever, _)| *lever == Lever::Power)
+        );
+        assert!(
+            sim.levers_sent[power_sends..]
+                .iter()
+                .all(|(lever, _)| *lever == Lever::Propeller)
+        );
+        // Power went up from 50 %, the propeller down from 100 %.
+        assert!(sim.levers_sent[power_sends - 1].1 > 8192);
+        assert!(sim.levers_sent.last().expect("the propeller was sent").1 < 16383);
+    }
+
+    #[test]
+    fn the_lever_part_leaves_the_yoke_alone_and_the_yoke_the_levers() {
+        let mut bench = lever_bench();
+        // Left stick full right, right stick at rest.
+        bench.set_controller(full(1.0, 0.0, false));
+
+        let status = bench.run(100);
+
+        assert!((status.yoke().roll().value() - 0.5).abs() < 1e-3);
+        assert!(bench.sim.borrow().levers_sent.is_empty());
+
+        // Right stick pushed, left stick at rest: the yoke stays where it is.
+        bench.set_controller(right_stick(1.0, false));
+        let after = bench.run(50);
+
+        assert_eq!(after.yoke(), status.yoke());
+        assert!(!bench.sim.borrow().levers_sent.is_empty());
+    }
+
+    #[test]
+    fn a_lost_controller_stops_the_levers() {
+        let mut bench = lever_bench();
+        bench.set_controller(right_stick(1.0, false));
+        bench.run(20);
+        let sent = bench.sim.borrow().levers_sent.len();
+
+        bench.set_controller(ControllerPoll::Missing);
+        bench.run(100);
+
+        assert_eq!(bench.sim.borrow().levers_sent.len(), sent);
+    }
+
+    #[test]
+    fn a_silent_controller_stops_the_levers() {
+        let mut bench = lever_bench();
+        bench.set_controller(right_stick(1.0, false));
+        bench.run(10);
+
+        // No more reports with the right stick pushed.
+        bench.set_controller(ControllerPoll::Idle);
+        bench.run(30);
+        let sent = bench.sim.borrow().levers_sent.len();
+        bench.run(100);
+
+        assert_eq!(bench.sim.borrow().levers_sent.len(), sent);
+    }
+
+    #[test]
+    fn outside_the_cockpit_the_status_says_so() {
+        let mut bench = lever_bench();
+        bench.sim.borrow_mut().cockpit = Some(false);
+        bench.set_controller(right_stick(1.0, false));
+
+        let status = bench.run(20);
+
+        assert_eq!(status.levers(), &LeverStatus::NotInCockpit);
+        assert!(bench.sim.borrow().levers_sent.is_empty());
     }
 
     #[test]
