@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::look::MouseLookSettings;
+
 /// Longest time one step accounts for. A stalled loop must not make the yoke jump.
 pub const MAX_STEP: Duration = Duration::from_millis(50);
 
@@ -431,6 +433,8 @@ pub struct Settings {
     pub autopilot_stand_aside: bool,
     /// Rumble of the controller at the stall warning.
     pub stall_rumble: RumbleStrength,
+    /// The camera that follows the mouse.
+    pub mouse_look: MouseLookSettings,
 }
 
 impl Default for Settings {
@@ -442,6 +446,7 @@ impl Default for Settings {
             return_strength: ReturnStrength::default(),
             autopilot_stand_aside: true,
             stall_rumble: RumbleStrength::default(),
+            mouse_look: MouseLookSettings::default(),
         }
     }
 }
@@ -1084,6 +1089,22 @@ mod tests {
         assert_eq!(settings.return_strength, ReturnStrength::default());
         assert!(settings.autopilot_stand_aside);
         assert_eq!(settings.stall_rumble, RumbleStrength::default());
+        assert_eq!(settings.mouse_look, MouseLookSettings::default());
+    }
+
+    #[test]
+    fn a_settings_file_of_the_second_version_gets_the_mouse_part_switched_off() {
+        // What version 0.2 stored: it knew nothing of the camera that follows the mouse.
+        let stored = "(roll:(max_speed:50.0,reverse:false),pitch:(max_speed:60.0,reverse:true),\
+            dead_zone:8.0,return_strength:150.0,autopilot_stand_aside:false,stall_rumble:70.0)";
+
+        let settings: Settings = ron::from_str(stored).expect("a 0.2 settings file must load");
+
+        assert!(close(settings.pitch.max_speed.percent_per_second(), 60.0));
+        assert!(close(settings.return_strength.percent_per_second(), 150.0));
+        assert!(!settings.autopilot_stand_aside);
+        assert!(!settings.mouse_look.enabled);
+        assert_eq!(settings.mouse_look, MouseLookSettings::default());
     }
 
     #[test]
@@ -1093,9 +1114,13 @@ mod tests {
         settings.return_strength = ReturnStrength::from_percent_per_second(250.0);
         settings.autopilot_stand_aside = false;
         settings.stall_rumble = RumbleStrength::from_percent(80.0);
+        settings.mouse_look.enabled = true;
+        settings.mouse_look.sensitivity = crate::look::Sensitivity::from_percent(180.0);
+        settings.mouse_look.reverse_vertical = true;
 
         let stored = ron::ser::to_string(&settings).expect("settings must be storable");
         let loaded: Settings = ron::from_str(&stored).expect("stored settings must load");
+        assert_eq!(loaded.mouse_look, settings.mouse_look);
 
         assert!(close(loaded.roll.max_speed.percent_per_second(), 120.0));
         assert!(loaded.pitch.reverse);

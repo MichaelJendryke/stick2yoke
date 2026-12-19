@@ -10,6 +10,8 @@ Microsoft Flight Simulator 2024, instead of its position.
 * While the autopilot is on, the stick is ignored.
 * At the stall warning the controller rumbles.
 * Works for roll (left/right) and pitch (forward/back).
+* Experimental: the cockpit camera follows the mouse while the cursor stays in the
+  middle for clicking.
 
 It is a small Windows program that runs next to the sim. It changes nothing inside
 the sim or the aircraft. It feeds the sim's two regular axis inputs for ailerons and
@@ -45,6 +47,7 @@ image::docs/window.png[The stick2yoke window,520]
 Controller, Simulator:: whether each one is connected, and if not, why.
 Airspeed, Autopilot:: what the program reads from the sim. "Not known" means the sim
   sends nothing, as in the menus.
+Camera:: what the camera that follows the mouse is doing, and if it cannot work, why.
 Speed at full stick:: how fast the yoke turns with the stick fully pushed.
   100 % per second takes the yoke from neutral to its stop in one second.
 Reverse:: tick it if an axis moves the wrong way.
@@ -59,6 +62,7 @@ Autopilot:: ignore the stick while the autopilot is on. When it comes on, the yo
   goes to neutral.
 Stall rumble:: how strongly the controller rumbles at the stall warning in the air.
   0 switches it off. Works by cable only.
+Mouse:: the camera that follows the mouse, see below.
 Yoke position:: where the program holds the yoke.
 
 The settings are remembered. If no window appears, look for
@@ -72,6 +76,34 @@ stick is moved or pressed.
 Holding the stick, your push and the air balance, and the yoke settles. The same push
 gives less yoke the faster the aircraft flies, as the controls of a real aircraft get
 heavier with speed. To keep the nose where it is without holding the stick, trim.
+
+=== The camera that follows the mouse (experimental)
+
+In the sim the mouse is either a cursor for clicking or, with the right button held,
+a free look. With this part it is both: the cursor stays in the middle of the sim's
+window and can always click, and the cockpit camera turns to where the mouse moves. A
+small movement turns it a little, a fast one turns it fast.
+
+. Tick "Follows the mouse". Nothing happens yet.
+. In the cockpit, press the controller's touchpad. The camera now follows the mouse.
+. Press the touchpad again for a free cursor, for the toolbar or the tablet.
+
+If the touchpad press has an assignment in the sim, remove it. In the sim's menus,
+while paused, and when another window is in front, the cursor is free by itself.
+
+Sensitivity:: at 100 % what was under the cursor comes exactly to the middle.
+Reverse left/right, up/down:: tick it if the view turns the wrong way.
+
+This part rests on the sim's camera interface for add-ons, which its makers mark as
+beta. Known limits:
+
+* The view starts straight ahead each time the mode is switched on.
+* The zoom and the seat position are taken over from the sim's camera at that moment
+  and stay as they are while the mode is on.
+* It needs a current developer kit. With an older one the Camera line says so, and
+  everything else works as before.
+* In the sim's camera panel (Camera, Add-ons) add-on cameras can be switched off.
+  Then this part cannot work.
 
 == Build
 
@@ -116,3 +148,7 @@ An add-on aircraft with an autopilot of its own may not tell the sim that it is 
 The Autopilot line in the window shows what the program sees.
 
 `SimConnect.dll` is not part of this repository. It comes with the sim's developer kit.
+
+== Licence
+
+MIT, see `LICENSE`.

@@ -4,11 +4,14 @@
 //! - [`rate`]: the maths, from stick deflection to yoke position
 //! - [`dualsense`]: reading the PS5 controller
 //! - [`simlink`]: sending the yoke position to the simulator
-//! - [`control`]: the background loop that ties the three together
+//! - [`look`] and [`mouse`]: the camera that follows the mouse (experimental)
+//! - [`control`]: the background loop that ties them together
 //! - [`ui`]: the window
 
 pub mod control;
 pub mod dualsense;
+pub mod look;
+pub mod mouse;
 pub mod rate;
 pub mod simlink;
 pub mod ui;

@@ -1,11 +1,14 @@
 //! The link to the simulator through `SimConnect.dll`, the sim's official interface
 //! for outside programs.
 //!
-//! Two directions:
+//! Three things go over it:
 //! - The yoke position goes to the sim's two standard axis inputs, `AXIS_AILERONS_SET`
 //!   and `AXIS_ELEVATOR_SET`, the same two a joystick assignment feeds.
 //! - Four values come back every drawn frame: airspeed, autopilot on, stall warning,
 //!   on ground.
+//! - For the camera that follows the mouse: the sim's add-on camera is taken, placed
+//!   and handed back. Those functions are newer and marked as beta by the sim's
+//!   makers, so they are looked up on their own. Without them the rest still works.
 //!
 //! `SimConnect.dll` is not part of this program. It comes with the sim's developer kit
 //! and is loaded when the program runs.
@@ -119,6 +122,7 @@ pub enum SimLinkError {
 #[cfg(any(windows, test))]
 mod message {
     use super::SimReadings;
+    use crate::look::{CAMERA_BLOCK_SIZE, CameraLink, CameraSeat};
     use crate::rate::Airspeed;
 
     // Message numbers from `SimConnect.h` of the developer kit (`SIMCONNECT_RECV_ID`).
@@ -128,6 +132,10 @@ mod message {
     const ID_QUIT: u32 = 3;
     /// `SIMCONNECT_RECV_ID_SIMOBJECT_DATA`: values this program asked for.
     const ID_VALUES: u32 = 8;
+    /// `SIMCONNECT_RECV_ID_CAMERA_DATA`: where a camera sits, the answer to a question.
+    const ID_CAMERA_DATA: u32 = 40;
+    /// `SIMCONNECT_RECV_ID_CAMERA_STATUS`: who has the add-on camera.
+    const ID_CAMERA_STATUS: u32 = 41;
 
     // Every message starts with three 4-byte numbers: size, version, message number
     // (`SIMCONNECT_RECV`). All numbers are little-endian.
@@ -139,19 +147,42 @@ mod message {
     const REQUEST_AT: usize = 12;
     /// The values follow those seven fields.
     const VALUES_AT: usize = 40;
+    /// The block of camera settings in a camera data message
+    /// (`SIMCONNECT_RECV_CAMERA_DATA`).
+    const CAMERA_BLOCK_AT: usize = 12;
+    /// Who has the camera, and whether the sim moves it itself, in a camera status
+    /// message (`SIMCONNECT_RECV_CAMERA_STATUS`).
+    const CAMERA_OWNER_AT: usize = 12;
+    const CAMERA_SIM_CONTROLLED_AT: usize = 16;
 
-    /// The number this program gives its one request for values.
+    // Who has the add-on camera (`SIMCONNECT_CAMERA_AVAILABILITY`).
+    const OWNER_NOBODY: u32 = 0;
+    const OWNER_THIS_PROGRAM: u32 = 1;
+    const OWNER_ANOTHER_ADD_ON: u32 = 2;
+    const OWNER_SWITCHED_OFF: u32 = 3;
+
+    /// The number this program gives its request for the flight values.
     pub const READINGS_REQUEST: u32 = 1;
+    /// The number this program gives its request for the sim's camera state.
+    pub const CAMERA_STATE_REQUEST: u32 = 2;
+    /// `SIMCONNECT_EXCEPTION_CAMERA_API`: the sim refuses something about the camera.
+    pub const COMPLAINT_CAMERA: u32 = 46;
 
     /// One message from the sim, as far as this program reads it.
-    #[derive(Debug, Clone, Copy, PartialEq)]
+    #[derive(Debug, Clone, PartialEq)]
     pub enum Message {
         /// The sim is closing.
         Quit,
         /// The sim reports an error, by number.
         Complaint(u32),
-        /// The values asked for.
+        /// The flight values asked for.
         Readings(SimReadings),
+        /// Which of its cameras the sim shows (2 is the cockpit).
+        CameraState(i32),
+        /// Where the sim's camera sits, the answer to a question.
+        CameraSeat(CameraSeat),
+        /// Who has the add-on camera.
+        CameraOwner(CameraLink),
         /// Anything else, or a message too short to read.
         Other,
     }
@@ -161,17 +192,19 @@ mod message {
         Some(u32::from_le_bytes(field.try_into().ok()?))
     }
 
+    fn i32_at(bytes: &[u8], at: usize) -> Option<i32> {
+        let field = bytes.get(at..at.checked_add(4)?)?;
+        Some(i32::from_le_bytes(field.try_into().ok()?))
+    }
+
     fn f64_at(bytes: &[u8], at: usize) -> Option<f64> {
         let field = bytes.get(at..at.checked_add(8)?)?;
         Some(f64::from_le_bytes(field.try_into().ok()?))
     }
 
-    /// The values arrive as four 64-bit numbers in the order they were asked for:
-    /// airspeed in knots, then autopilot on, stall warning and on ground as 1 or 0.
+    /// The flight values arrive as four 64-bit numbers in the order they were asked
+    /// for: airspeed in knots, then autopilot on, stall warning and on ground as 1 or 0.
     fn decode_readings(bytes: &[u8]) -> Option<SimReadings> {
-        if u32_at(bytes, REQUEST_AT)? != READINGS_REQUEST {
-            return None;
-        }
         let value = |index: usize| f64_at(bytes, VALUES_AT + index * 8);
         let is_set = |index: usize| value(index).map(|number| number > 0.5);
         Some(SimReadings::new(
@@ -183,22 +216,45 @@ mod message {
         ))
     }
 
+    fn decode_values(bytes: &[u8]) -> Option<Message> {
+        match u32_at(bytes, REQUEST_AT)? {
+            READINGS_REQUEST => decode_readings(bytes).map(Message::Readings),
+            // The camera state arrives as one 32-bit number.
+            CAMERA_STATE_REQUEST => i32_at(bytes, VALUES_AT).map(Message::CameraState),
+            _ => None,
+        }
+    }
+
+    fn decode_camera_seat(bytes: &[u8]) -> Option<Message> {
+        let block = bytes.get(CAMERA_BLOCK_AT..CAMERA_BLOCK_AT.checked_add(CAMERA_BLOCK_SIZE)?)?;
+        CameraSeat::from_block(block).map(Message::CameraSeat)
+    }
+
+    fn decode_camera_owner(bytes: &[u8]) -> Option<Message> {
+        let sim_controlled = u32_at(bytes, CAMERA_SIM_CONTROLLED_AT)? != 0;
+        let owner = match u32_at(bytes, CAMERA_OWNER_AT)? {
+            OWNER_NOBODY => CameraLink::Free,
+            OWNER_THIS_PROGRAM => CameraLink::Ours { sim_controlled },
+            OWNER_ANOTHER_ADD_ON => CameraLink::Other,
+            OWNER_SWITCHED_OFF => CameraLink::SwitchedOff,
+            _ => return None,
+        };
+        Some(Message::CameraOwner(owner))
+    }
+
     pub fn decode(bytes: &[u8]) -> Message {
         let Some(id) = u32_at(bytes, ID_AT) else {
             return Message::Other;
         };
-        match id {
-            ID_QUIT => Message::Quit,
-            ID_EXCEPTION => match u32_at(bytes, EXCEPTION_AT) {
-                Some(number) => Message::Complaint(number),
-                None => Message::Other,
-            },
-            ID_VALUES => match decode_readings(bytes) {
-                Some(readings) => Message::Readings(readings),
-                None => Message::Other,
-            },
-            _ => Message::Other,
-        }
+        let decoded = match id {
+            ID_QUIT => Some(Message::Quit),
+            ID_EXCEPTION => u32_at(bytes, EXCEPTION_AT).map(Message::Complaint),
+            ID_VALUES => decode_values(bytes),
+            ID_CAMERA_DATA => decode_camera_seat(bytes),
+            ID_CAMERA_STATUS => decode_camera_owner(bytes),
+            _ => None,
+        };
+        decoded.unwrap_or(Message::Other)
     }
 }
 
@@ -218,6 +274,7 @@ mod windows {
     use super::message::{self, Message};
     use super::{SimLinkError, SimReadings, SimState};
     use crate::control::Simulator;
+    use crate::look::{CAMERA_BLOCK_PARTS, CAMERA_BLOCK_SIZE, CameraLink, CameraSeat};
     use crate::rate::{SimAxes, SimAxisValue};
 
     const LIBRARY_NAME: &str = "SimConnect.dll";
@@ -243,8 +300,14 @@ mod windows {
         (c"STALL WARNING", c"bool", "STALL WARNING"),
         (c"SIM ON GROUND", c"bool", "SIM ON GROUND"),
     ];
-    /// The number this program gives its one set of values.
+    /// The number this program gives its set of flight values.
     const VALUES_DEFINITION: u32 = 1;
+    /// The number this program gives the sim's camera state, which it reads and writes.
+    const CAMERA_STATE_DEFINITION: u32 = 2;
+    const CAMERA_STATE_VALUE: &CStr = c"CAMERA STATE";
+    const CAMERA_STATE_UNIT: &CStr = c"Enum";
+    /// The camera state of the cockpit view.
+    const CAMERA_STATE_COCKPIT: i32 = 2;
 
     // Values from `SimConnect.h` of the developer kit.
     /// `SIMCONNECT_OBJECT_ID_USER`: the user's own aircraft.
@@ -253,12 +316,22 @@ mod windows {
     const GROUP_PRIORITY_HIGHEST: u32 = 1;
     /// `SIMCONNECT_EVENT_FLAG_GROUPID_IS_PRIORITY`.
     const EVENT_FLAG_GROUPID_IS_PRIORITY: u32 = 0x10;
-    /// `SIMCONNECT_DATATYPE_FLOAT64`: every value is asked for as a 64-bit number.
+    /// `SIMCONNECT_DATATYPE_INT32`.
+    const DATATYPE_INT32: u32 = 1;
+    /// `SIMCONNECT_DATATYPE_FLOAT64`: the flight values are asked for as 64-bit numbers.
     const DATATYPE_FLOAT64: u32 = 4;
     /// `SIMCONNECT_UNUSED`: no number of its own for a value.
     const UNUSED: u32 = u32::MAX;
     /// `SIMCONNECT_PERIOD_VISUAL_FRAME`: send the values every drawn frame.
     const PERIOD_VISUAL_FRAME: u32 = 2;
+    /// `SIMCONNECT_PERIOD_SECOND`: send the values once a second.
+    const PERIOD_SECOND: u32 = 4;
+    /// `SIMCONNECT_POSITION_REFERENTIAL_EYEPOINT`: measured from the pilot's eye point.
+    const REFERENCE_EYE_POINT: u32 = 3;
+    /// `SIMCONNECT_CAMERA_FLAG_INTERACTION`: clicking in the cockpit stays possible.
+    const CAMERA_FLAG_INTERACTION: u32 = 0x01;
+    /// An empty camera name: go back to the camera the sim showed before.
+    const PREVIOUS_CAMERA: &CStr = c"";
 
     /// How long to wait before trying to reach the sim again.
     const RETRY: Duration = Duration::from_secs(2);
@@ -267,6 +340,9 @@ mod windows {
     /// The sim sends the values every frame. Without news for this long (menu, loading)
     /// they count as not known.
     const READINGS_VALID: Duration = Duration::from_secs(2);
+
+    const NO_CAMERA_FUNCTIONS: &str = "the developer kit's SimConnect.dll has no camera \
+        functions. Install the current kit from the sim: Help, SDK Installer";
 
     type Handle = *mut c_void;
     /// Windows result code: negative means failure.
@@ -296,19 +372,29 @@ mod windows {
     type RequestValuesFn =
         unsafe extern "system" fn(Handle, u32, u32, u32, u32, u32, u32, u32, u32) -> HResult;
 
-    /// What the messages of one round said.
-    enum Messages {
-        /// The sim is still there. Carries the last error it reported and the newest
-        /// values, if any came.
-        Running {
-            complaint: Option<u32>,
-            readings: Option<SimReadings>,
-        },
-        /// The sim is closing.
-        Quit,
+    // The camera functions.
+    type CameraNameFn = unsafe extern "system" fn(Handle, *const c_char) -> HResult;
+    type CameraNumberFn = unsafe extern "system" fn(Handle, u32) -> HResult;
+    type CameraPlainFn = unsafe extern "system" fn(Handle) -> HResult;
+    /// The sim's header takes the block of camera settings "by value". For a block
+    /// this size that means, on 64-bit Windows, a pointer to a copy the caller makes.
+    type CameraSetFn =
+        unsafe extern "system" fn(Handle, *mut [u8; CAMERA_BLOCK_SIZE], u32) -> HResult;
+    type SetValueFn =
+        unsafe extern "system" fn(Handle, u32, u32, u32, u32, u32, *mut c_void) -> HResult;
+
+    /// The camera functions of `SimConnect.dll`. Older developer kits lack them.
+    struct CameraFunctions {
+        acquire: CameraNameFn,
+        release: CameraNameFn,
+        set: CameraSetFn,
+        get: CameraNumberFn,
+        enable_flag: CameraNumberFn,
+        subscribe_status: CameraPlainFn,
+        set_value: SetValueFn,
     }
 
-    /// The loaded `SimConnect.dll` and the seven functions used from it.
+    /// The loaded `SimConnect.dll` and the functions used from it.
     struct Library {
         open: OpenFn,
         close: CloseFn,
@@ -317,6 +403,8 @@ mod windows {
         next_message: NextMessageFn,
         add_value: AddValueFn,
         request_values: RequestValuesFn,
+        /// `None` when the library has no camera functions.
+        camera: Option<CameraFunctions>,
         /// Keeps the library loaded for as long as the function pointers above are used.
         _library: libloading::Library,
     }
@@ -324,6 +412,26 @@ mod windows {
     /// An open connection to the sim.
     struct Connection {
         handle: Handle,
+    }
+
+    /// What is known about the sim's add-on camera on this connection.
+    #[derive(Default)]
+    struct CameraSide {
+        /// Who has the camera, from the sim's status messages. `None` before the first.
+        owner: Option<CameraLink>,
+        /// Where the sim's own camera sat when the camera was last asked for.
+        seat: Option<CameraSeat>,
+        /// Which of its cameras the sim shows, now and when the camera was asked for.
+        state: Option<i32>,
+        state_at_start: Option<i32>,
+        /// This program asked for the camera and has not handed it back.
+        wanted: bool,
+        /// Clicking in the cockpit has been switched on for the camera.
+        clicking_allowed: bool,
+        /// The camera could not be set up on this connection. The text says why.
+        broken: Option<String>,
+        /// The sim refused the last request for the camera. The text says why.
+        refusal: Option<String>,
     }
 
     /// Places `SimConnect.dll` is looked for, in this order: next to this program,
@@ -361,6 +469,110 @@ mod windows {
         Ok(*symbol)
     }
 
+    fn failed(what: &str, code: HResult) -> String {
+        format!("the sim did not accept {what} (code {code:#010x})")
+    }
+
+    impl CameraFunctions {
+        /// Looks the camera functions up. An error means the library has none, or not
+        /// all of them.
+        fn load(library: &libloading::Library) -> Result<Self, SimLinkError> {
+            // SAFETY: the types are the declarations in `SimConnect.h` of the developer
+            // kit: `SimConnect_CameraAcquire(HANDLE, const char*)`,
+            // `SimConnect_CameraRelease(HANDLE, const char*)`,
+            // `SimConnect_CameraSet(HANDLE, SIMCONNECT_DATA_CAMERA, DWORD)` with the
+            // 84-byte block passed as a pointer to a copy,
+            // `SimConnect_CameraGet(HANDLE, DWORD)`,
+            // `SimConnect_CameraEnableFlag(HANDLE, DWORD)`,
+            // `SimConnect_SubscribeToCameraStatusUpdate(HANDLE)`,
+            // `SimConnect_SetDataOnSimObject(HANDLE, DWORD, DWORD, DWORD, DWORD, DWORD,
+            // void*)`, all returning `HRESULT`.
+            unsafe {
+                Ok(Self {
+                    acquire: function(library, "SimConnect_CameraAcquire")?,
+                    release: function(library, "SimConnect_CameraRelease")?,
+                    set: function(library, "SimConnect_CameraSet")?,
+                    get: function(library, "SimConnect_CameraGet")?,
+                    enable_flag: function(library, "SimConnect_CameraEnableFlag")?,
+                    subscribe_status: function(
+                        library,
+                        "SimConnect_SubscribeToCameraStatusUpdate",
+                    )?,
+                    set_value: function(library, "SimConnect_SetDataOnSimObject")?,
+                })
+            }
+        }
+
+        /// Asks where the sim's camera sits, then asks for the add-on camera. In this
+        /// order, so the answer describes the sim's own camera.
+        fn start(&self, connection: &Connection) -> Result<(), String> {
+            // SAFETY: the handle is an open connection; the other argument is a number.
+            let code = unsafe { (self.get)(connection.handle, REFERENCE_EYE_POINT) };
+            if code < 0 {
+                return Err(failed("the question where its camera sits", code));
+            }
+            // SAFETY: the handle is an open connection; the name is a C string that
+            // outlives the call.
+            let code = unsafe { (self.acquire)(connection.handle, CLIENT_NAME.as_ptr()) };
+            if code < 0 {
+                return Err(failed("the request for the camera", code));
+            }
+            Ok(())
+        }
+
+        fn place(
+            &self,
+            connection: &Connection,
+            block: &[u8; CAMERA_BLOCK_SIZE],
+        ) -> Result<(), String> {
+            // The sim gets its own copy, as "by value" promises it.
+            let mut copy = *block;
+            // SAFETY: the handle is an open connection; `copy` is a valid block of the
+            // size the sim reads and lives until the call returns.
+            let code = unsafe { (self.set)(connection.handle, &mut copy, CAMERA_BLOCK_PARTS) };
+            if code < 0 {
+                return Err(failed("the camera position", code));
+            }
+            Ok(())
+        }
+
+        fn allow_clicking(&self, connection: &Connection) -> Result<(), String> {
+            // SAFETY: the handle is an open connection; the other argument is a number.
+            let code = unsafe { (self.enable_flag)(connection.handle, CAMERA_FLAG_INTERACTION) };
+            if code < 0 {
+                return Err(failed("clicking through the camera", code));
+            }
+            Ok(())
+        }
+
+        /// Hands the camera back. If the sim showed the cockpit before, it is told to
+        /// show it again, because it can end in the outside view otherwise.
+        fn hand_back(&self, connection: &Connection, back_to_cockpit: bool) {
+            // SAFETY: the handle is an open connection; the name is a C string that
+            // outlives the call. If the sim refuses, there is no camera to hand back.
+            let _ = unsafe { (self.release)(connection.handle, PREVIOUS_CAMERA.as_ptr()) };
+            if !back_to_cockpit {
+                return;
+            }
+            let mut state = CAMERA_STATE_COCKPIT;
+            // SAFETY: the handle is an open connection; `state` is one 32-bit number,
+            // which is what the definition holds and what the size argument says, and
+            // it lives until the call returns. If the sim refuses, its camera stays
+            // where the hand-back left it.
+            let _ = unsafe {
+                (self.set_value)(
+                    connection.handle,
+                    CAMERA_STATE_DEFINITION,
+                    OBJECT_ID_USER,
+                    0,
+                    0,
+                    size_of::<i32>() as u32,
+                    (&raw mut state).cast::<c_void>(),
+                )
+            };
+        }
+    }
+
     impl Library {
         fn load() -> Result<Self, SimLinkError> {
             let path = candidates()
@@ -372,6 +584,9 @@ mod windows {
             // `SimConnect.dll` is expected, never from a search by bare name.
             let library = unsafe { libloading::Library::new(path.as_path()) }
                 .map_err(|source| SimLinkError::LibraryLoad { path, source })?;
+            // A library without the camera functions is fine: only the camera that
+            // follows the mouse needs them.
+            let camera = CameraFunctions::load(&library).ok();
             // SAFETY: the seven types are the declarations in `SimConnect.h` of the
             // developer kit: `SimConnect_Open(HANDLE*, LPCSTR, HWND, DWORD, HANDLE, DWORD)`,
             // `SimConnect_Close(HANDLE)`,
@@ -393,6 +608,7 @@ mod windows {
                     next_message: function(&library, "SimConnect_GetNextDispatch")?,
                     add_value: function(&library, "SimConnect_AddToDataDefinition")?,
                     request_values: function(&library, "SimConnect_RequestDataOnSimObject")?,
+                    camera,
                     _library: library,
                 })
             }
@@ -447,46 +663,112 @@ mod windows {
             Ok(())
         }
 
-        /// Asks the sim to send the four values of the user's aircraft every frame.
-        fn ask_for_values(&self, connection: &Connection) -> Result<(), SimLinkError> {
-            for (value, unit, name) in VALUES {
-                // SAFETY: the handle is an open connection; name and unit are C strings
-                // that outlive the call; the rest are plain numbers.
-                let code = unsafe {
-                    (self.add_value)(
-                        connection.handle,
-                        VALUES_DEFINITION,
-                        value.as_ptr(),
-                        unit.as_ptr(),
-                        DATATYPE_FLOAT64,
-                        0.0,
-                        UNUSED,
-                    )
-                };
-                if code < 0 {
-                    return Err(SimLinkError::RequestValue { name, code });
-                }
+        /// Adds one value to a set of values.
+        fn add_value(
+            &self,
+            connection: &Connection,
+            definition: u32,
+            (value, unit): (&CStr, &CStr),
+            datatype: u32,
+        ) -> HResult {
+            // SAFETY: the handle is an open connection; name and unit are C strings
+            // that outlive the call; the rest are plain numbers.
+            unsafe {
+                (self.add_value)(
+                    connection.handle,
+                    definition,
+                    value.as_ptr(),
+                    unit.as_ptr(),
+                    datatype,
+                    0.0,
+                    UNUSED,
+                )
             }
+        }
+
+        /// Asks the sim to send a set of values of the user's aircraft again and again.
+        fn request_values(
+            &self,
+            connection: &Connection,
+            request: u32,
+            definition: u32,
+            period: u32,
+        ) -> HResult {
             // SAFETY: the handle is an open connection; all other arguments are plain
-            // numbers. The four zeros are: no flags, start at once, every frame, no end.
-            let code = unsafe {
+            // numbers. The four zeros are: no flags, start at once, every period, no end.
+            unsafe {
                 (self.request_values)(
                     connection.handle,
-                    message::READINGS_REQUEST,
-                    VALUES_DEFINITION,
+                    request,
+                    definition,
                     OBJECT_ID_USER,
-                    PERIOD_VISUAL_FRAME,
+                    period,
                     0,
                     0,
                     0,
                     0,
                 )
-            };
+            }
+        }
+
+        /// Asks the sim to send the four flight values every frame.
+        fn ask_for_values(&self, connection: &Connection) -> Result<(), SimLinkError> {
+            for (value, unit, name) in VALUES {
+                let code = self.add_value(
+                    connection,
+                    VALUES_DEFINITION,
+                    (value, unit),
+                    DATATYPE_FLOAT64,
+                );
+                if code < 0 {
+                    return Err(SimLinkError::RequestValue { name, code });
+                }
+            }
+            let code = self.request_values(
+                connection,
+                message::READINGS_REQUEST,
+                VALUES_DEFINITION,
+                PERIOD_VISUAL_FRAME,
+            );
             if code < 0 {
                 return Err(SimLinkError::RequestValue {
                     name: "the flight values",
                     code,
                 });
+            }
+            Ok(())
+        }
+
+        /// Sets up what the camera that follows the mouse needs: the sim's camera
+        /// state once a second, and word of who has the add-on camera. This is kept
+        /// apart from the flight values, so trouble here cannot disturb them.
+        fn prepare_camera(
+            &self,
+            connection: &Connection,
+            camera: &CameraFunctions,
+        ) -> Result<(), String> {
+            let code = self.add_value(
+                connection,
+                CAMERA_STATE_DEFINITION,
+                (CAMERA_STATE_VALUE, CAMERA_STATE_UNIT),
+                DATATYPE_INT32,
+            );
+            if code < 0 {
+                return Err(failed("the camera state value", code));
+            }
+            let code = self.request_values(
+                connection,
+                message::CAMERA_STATE_REQUEST,
+                CAMERA_STATE_DEFINITION,
+                PERIOD_SECOND,
+            );
+            if code < 0 {
+                return Err(failed("the request for the camera state", code));
+            }
+            // SAFETY: the handle is an open connection.
+            let code = unsafe { (camera.subscribe_status)(connection.handle) };
+            if code < 0 {
+                return Err(failed("the request for camera news", code));
             }
             Ok(())
         }
@@ -528,10 +810,9 @@ mod windows {
             self.send_one(connection, ELEVATOR_ID, axes.elevator())
         }
 
-        /// Reads the messages the sim has sent since the last round.
-        fn read_messages(&self, connection: &Connection) -> Messages {
-            let mut complaint = None;
-            let mut readings = None;
+        /// Reads the messages the sim has sent since the last round and hands each to
+        /// `take`. Returns whether the sim said that it is closing.
+        fn read_messages(&self, connection: &Connection, take: &mut dyn FnMut(Message)) -> bool {
             for _ in 0..MAX_MESSAGES_PER_ROUND {
                 let mut start: *mut u8 = ptr::null_mut();
                 let mut size: u32 = 0;
@@ -548,16 +829,11 @@ mod windows {
                 // this pass of the loop.
                 let bytes = unsafe { std::slice::from_raw_parts(start, size as usize) };
                 match message::decode(bytes) {
-                    Message::Quit => return Messages::Quit,
-                    Message::Complaint(number) => complaint = Some(number),
-                    Message::Readings(newest) => readings = Some(newest),
-                    Message::Other => {}
+                    Message::Quit => return true,
+                    other => take(other),
                 }
             }
-            Messages::Running {
-                complaint,
-                readings,
-            }
+            false
         }
     }
 
@@ -570,6 +846,7 @@ mod windows {
         state: SimState,
         /// The newest values from the sim and when they came.
         readings: Option<(SimReadings, Instant)>,
+        camera: CameraSide,
     }
 
     impl SimLink {
@@ -580,6 +857,7 @@ mod windows {
                 next_attempt: now,
                 state: SimState::Waiting("starting".to_owned()),
                 readings: None,
+                camera: CameraSide::default(),
             }
         }
 
@@ -590,6 +868,7 @@ mod windows {
             self.next_attempt = now + RETRY;
             self.state = SimState::Waiting(reason);
             self.readings = None;
+            self.camera = CameraSide::default();
         }
 
         fn attempt(&mut self) -> SimState {
@@ -603,6 +882,10 @@ mod windows {
             };
             match library.connect() {
                 Ok(connection) => {
+                    self.camera = CameraSide::default();
+                    if let Some(camera) = &library.camera {
+                        self.camera.broken = library.prepare_camera(&connection, camera).err();
+                    }
                     self.connection = Some(connection);
                     SimState::Connected { complaint: None }
                 }
@@ -619,29 +902,62 @@ mod windows {
                 self.readings = None;
             }
         }
+
+        /// The open connection together with the camera functions, when both exist.
+        fn camera_connection(&self) -> Option<(&CameraFunctions, &Connection)> {
+            let library = self.library.as_ref()?;
+            Some((library.camera.as_ref()?, self.connection.as_ref()?))
+        }
     }
 
     impl Simulator for SimLink {
         fn maintain(&mut self, now: Instant) -> SimState {
             if let (Some(library), Some(connection)) = (&self.library, &self.connection) {
-                match library.read_messages(connection) {
-                    Messages::Running {
-                        complaint,
-                        readings,
-                    } => {
-                        if let Some(number) = complaint {
-                            self.state = SimState::Connected {
-                                complaint: Some(number),
-                            };
+                let (state, readings, camera) =
+                    (&mut self.state, &mut self.readings, &mut self.camera);
+                let closing = library.read_messages(connection, &mut |message| match message {
+                    // Handled by `read_messages` itself.
+                    Message::Quit => {}
+                    Message::Complaint(message::COMPLAINT_CAMERA) => {
+                        if camera.wanted {
+                            camera.refusal = Some(format!(
+                                "the sim refused the camera (error {})",
+                                message::COMPLAINT_CAMERA
+                            ));
                         }
-                        if let Some(newest) = readings {
-                            self.readings = Some((newest, now));
+                    }
+                    Message::Complaint(number) => {
+                        *state = SimState::Connected {
+                            complaint: Some(number),
+                        };
+                    }
+                    Message::Readings(newest) => *readings = Some((newest, now)),
+                    Message::CameraState(number) => camera.state = Some(number),
+                    Message::CameraSeat(seat) => {
+                        // Only the answer to the question asked when starting counts.
+                        if camera.wanted && camera.seat.is_none() {
+                            camera.seat = Some(seat);
                         }
-                        self.expire_readings(now);
                     }
-                    Messages::Quit => {
-                        self.drop_connection(now, "the simulator was closed".to_owned());
+                    Message::CameraOwner(owner) => {
+                        if owner.is_ours() && camera.wanted && !camera.clicking_allowed {
+                            camera.clicking_allowed = true;
+                            let refused = library
+                                .camera
+                                .as_ref()
+                                .and_then(|functions| functions.allow_clicking(connection).err());
+                            if refused.is_some() {
+                                camera.refusal = refused;
+                            }
+                        }
+                        camera.owner = Some(owner);
                     }
+                    Message::Other => {}
+                });
+                if closing {
+                    self.drop_connection(now, "the simulator was closed".to_owned());
+                } else {
+                    self.expire_readings(now);
                 }
                 return self.state.clone();
             }
@@ -666,6 +982,60 @@ mod windows {
         fn readings(&self) -> Option<SimReadings> {
             self.readings.map(|(readings, _)| readings)
         }
+
+        fn camera_link(&self) -> CameraLink {
+            let (Some(library), Some(_)) = (&self.library, &self.connection) else {
+                return CameraLink::Unavailable("the sim is not connected".to_owned());
+            };
+            if library.camera.is_none() {
+                return CameraLink::Unavailable(NO_CAMERA_FUNCTIONS.to_owned());
+            }
+            if let Some(reason) = &self.camera.broken {
+                return CameraLink::Unavailable(reason.clone());
+            }
+            if let Some(reason) = &self.camera.refusal {
+                return CameraLink::Refused(reason.clone());
+            }
+            self.camera.owner.clone().unwrap_or(CameraLink::Free)
+        }
+
+        fn camera_seat(&self) -> Option<CameraSeat> {
+            self.camera.seat
+        }
+
+        fn start_camera(&mut self) {
+            let Some((functions, connection)) = self.camera_connection() else {
+                return;
+            };
+            let started = functions.start(connection);
+            self.camera.seat = None;
+            self.camera.clicking_allowed = false;
+            self.camera.wanted = true;
+            self.camera.state_at_start = self.camera.state;
+            self.camera.refusal = started.err();
+        }
+
+        fn place_camera(&mut self, block: &[u8; CAMERA_BLOCK_SIZE]) {
+            let Some((functions, connection)) = self.camera_connection() else {
+                return;
+            };
+            if let Err(reason) = functions.place(connection, block) {
+                self.camera.refusal = Some(reason);
+            }
+        }
+
+        fn stop_camera(&mut self) {
+            if !self.camera.wanted {
+                return;
+            }
+            if let Some((functions, connection)) = self.camera_connection() {
+                let back_to_cockpit = self.camera.state_at_start == Some(CAMERA_STATE_COCKPIT);
+                functions.hand_back(connection, back_to_cockpit);
+            }
+            self.camera.wanted = false;
+            // The sim's word on the new owner follows. Until then nobody has it.
+            self.camera.owner = None;
+        }
     }
 
     impl Drop for SimLink {
@@ -686,7 +1056,8 @@ mod other {
     use crate::rate::SimAxes;
 
     /// Stand-in on systems other than Windows: the window and the controller work,
-    /// nothing is sent anywhere and nothing is read.
+    /// nothing is sent anywhere and nothing is read. The camera is out of reach, as
+    /// the trait says for a sim without one.
     pub struct SimLink;
 
     impl SimLink {
@@ -712,8 +1083,11 @@ mod other {
 
 #[cfg(test)]
 mod tests {
-    use super::message::{Message, READINGS_REQUEST, decode};
+    use super::message::{
+        CAMERA_STATE_REQUEST, COMPLAINT_CAMERA, Message, READINGS_REQUEST, decode,
+    };
     use super::*;
+    use crate::look::{CameraLink, CameraSeat, MouseLookSettings, ViewDirection, camera_block};
 
     /// A message as the sim sends it: size, version, message number, then the body.
     fn message(id: u32, body: &[u8]) -> Vec<u8> {
@@ -726,18 +1100,30 @@ mod tests {
         bytes
     }
 
-    /// A values message: seven 4-byte fields with the request number first and the
-    /// value count last, then the values.
-    fn values_message(request: u32, values: &[f64]) -> Vec<u8> {
-        let count = u32::try_from(values.len()).expect("a test message is short");
+    /// The seven 4-byte fields a values message starts with, the request number first
+    /// and the value count last.
+    fn values_head(request: u32, count: usize) -> Vec<u8> {
+        let count = u32::try_from(count).expect("a test message is short");
         let mut body = Vec::new();
         for field in [request, 0, 1, 0, 1, 1, count] {
             body.extend_from_slice(&field.to_le_bytes());
         }
+        body
+    }
+
+    fn values_message(request: u32, values: &[f64]) -> Vec<u8> {
+        let mut body = values_head(request, values.len());
         for value in values {
             body.extend_from_slice(&value.to_le_bytes());
         }
         message(8, &body)
+    }
+
+    fn camera_status_message(owner: u32, sim_controlled: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&owner.to_le_bytes());
+        body.extend_from_slice(&sim_controlled.to_le_bytes());
+        message(41, &body)
     }
 
     #[test]
@@ -805,7 +1191,7 @@ mod tests {
 
     #[test]
     fn values_of_another_request_or_cut_short_are_left_alone() {
-        let other_request = values_message(READINGS_REQUEST + 1, &[100.0, 0.0, 0.0, 0.0]);
+        let other_request = values_message(99, &[100.0, 0.0, 0.0, 0.0]);
         let three_values = values_message(READINGS_REQUEST, &[100.0, 0.0, 0.0]);
         let mut cut = values_message(READINGS_REQUEST, &[100.0, 0.0, 0.0, 0.0]);
         cut.truncate(cut.len() - 1);
@@ -821,6 +1207,10 @@ mod tests {
         assert_eq!(
             decode(&message(1, &7u32.to_le_bytes())),
             Message::Complaint(7)
+        );
+        assert_eq!(
+            decode(&message(1, &46u32.to_le_bytes())),
+            Message::Complaint(COMPLAINT_CAMERA)
         );
         assert_eq!(decode(&message(1, &[])), Message::Other);
     }
@@ -840,5 +1230,56 @@ mod tests {
         assert!(!readings.autopilot_on());
         assert!(readings.stall_warning());
         assert!(!readings.on_ground());
+    }
+
+    #[test]
+    fn decodes_the_sims_camera_state() {
+        let mut cockpit = values_head(CAMERA_STATE_REQUEST, 1);
+        cockpit.extend_from_slice(&2i32.to_le_bytes());
+        let cut = values_head(CAMERA_STATE_REQUEST, 1);
+
+        assert_eq!(decode(&message(8, &cockpit)), Message::CameraState(2));
+        assert_eq!(decode(&message(8, &cut)), Message::Other);
+    }
+
+    #[test]
+    fn decodes_who_has_the_camera() {
+        assert_eq!(
+            decode(&camera_status_message(0, 0)),
+            Message::CameraOwner(CameraLink::Free)
+        );
+        assert_eq!(
+            decode(&camera_status_message(1, 0)),
+            Message::CameraOwner(CameraLink::Ours {
+                sim_controlled: false
+            })
+        );
+        assert_eq!(
+            decode(&camera_status_message(1, 1)),
+            Message::CameraOwner(CameraLink::Ours {
+                sim_controlled: true
+            })
+        );
+        assert_eq!(
+            decode(&camera_status_message(2, 0)),
+            Message::CameraOwner(CameraLink::Other)
+        );
+        assert_eq!(
+            decode(&camera_status_message(3, 0)),
+            Message::CameraOwner(CameraLink::SwitchedOff)
+        );
+        assert_eq!(decode(&camera_status_message(9, 0)), Message::Other);
+        assert_eq!(decode(&message(41, &1u32.to_le_bytes())), Message::Other);
+    }
+
+    #[test]
+    fn decodes_where_the_sims_camera_sits() {
+        let seat = CameraSeat::new([0.02, 0.07, -0.04], 0.62);
+        let block = camera_block(seat, ViewDirection::AHEAD, &MouseLookSettings::default());
+        let mut cut = message(40, &block);
+        cut.truncate(cut.len() - 1);
+
+        assert_eq!(decode(&message(40, &block)), Message::CameraSeat(seat));
+        assert_eq!(decode(&cut), Message::Other);
     }
 }

@@ -11,6 +11,7 @@ use eframe::egui;
 
 use crate::control::{ControllerState, Shared, Status};
 use crate::dualsense::Link;
+use crate::look::{LookStatus, MouseLookSettings, Sensitivity};
 use crate::rate::{
     AxisSettings, DeadZone, MaxSpeed, ReturnStrength, RumbleStrength, Settings, TurnSpeed, Yoke,
 };
@@ -97,6 +98,8 @@ pub fn draw(ui: &mut egui::Ui, status: &Status, settings: &mut Settings, loop_st
         );
         ui.separator();
         feel_controls(ui, settings);
+        ui.separator();
+        mouse_controls(ui, &mut settings.mouse_look);
         ui.separator();
         yoke_view(ui, status.yoke());
     });
@@ -204,6 +207,21 @@ fn autopilot_text(flight: Option<SimReadings>, standing_aside: bool) -> (String,
     }
 }
 
+fn look_text(look: &LookStatus) -> (String, Tone) {
+    match look {
+        LookStatus::Off => ("off".to_owned(), Tone::Plain),
+        LookStatus::Ready => ("ready, press the touchpad".to_owned(), Tone::Plain),
+        LookStatus::Starting => ("asking the sim for the camera".to_owned(), Tone::Plain),
+        LookStatus::Following => ("following the mouse".to_owned(), Tone::Good),
+        LookStatus::PausedWindow => (
+            "paused: the sim's window is not in front".to_owned(),
+            Tone::Plain,
+        ),
+        LookStatus::PausedSim => ("paused: the sim has the camera".to_owned(), Tone::Plain),
+        LookStatus::Impossible(reason) => (format!("not possible: {reason}"), Tone::Warn),
+    }
+}
+
 fn status_row(ui: &mut egui::Ui, name: &str, (text, tone): (String, Tone)) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{name}:"));
@@ -224,6 +242,7 @@ fn status_rows(ui: &mut egui::Ui, status: &Status, loop_stopped: bool) {
         "Autopilot",
         autopilot_text(status.flight(), status.standing_aside()),
     );
+    status_row(ui, "Camera", look_text(status.look()));
     if loop_stopped {
         ui.colored_label(
             ui.visuals().error_fg_color,
@@ -312,6 +331,39 @@ fn feel_controls(ui: &mut egui::Ui, settings: &mut Settings) {
                 settings.stall_rumble = RumbleStrength::from_percent(rumble);
             }
             ui.weak("by cable only");
+        });
+        ui.end_row();
+    });
+}
+
+/// The camera that follows the mouse: on or off, how much it turns, which way.
+fn mouse_controls(ui: &mut egui::Ui, mouse_look: &mut MouseLookSettings) {
+    ui.strong("Mouse (experimental)");
+    settings_grid("mouse").show(ui, |ui| {
+        ui.label("Camera");
+        ui.checkbox(
+            &mut mouse_look.enabled,
+            "Follows the mouse (touchpad press switches)",
+        );
+        ui.end_row();
+
+        ui.label("Sensitivity");
+        let mut percent = mouse_look.sensitivity.percent();
+        let slider = egui::Slider::new(
+            &mut percent,
+            Sensitivity::MIN_PERCENT..=Sensitivity::MAX_PERCENT,
+        )
+        .fixed_decimals(0)
+        .suffix(" %");
+        if ui.add(slider).changed() {
+            mouse_look.sensitivity = Sensitivity::from_percent(percent);
+        }
+        ui.end_row();
+
+        ui.label("Direction");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut mouse_look.reverse_horizontal, "Reverse left/right");
+            ui.checkbox(&mut mouse_look.reverse_vertical, "Reverse up/down");
         });
         ui.end_row();
     });
@@ -450,6 +502,27 @@ mod tests {
                 .contains("SimConnect.dll")
         );
         assert!(sim_text(&SimState::WindowsOnly).0.contains("Windows"));
+    }
+
+    #[test]
+    fn every_state_of_the_mouse_part_has_its_own_text() {
+        assert_eq!(look_text(&LookStatus::Off), ("off".to_owned(), Tone::Plain));
+        assert!(look_text(&LookStatus::Ready).0.contains("touchpad"));
+        assert_eq!(look_text(&LookStatus::Ready).1, Tone::Plain);
+        assert_eq!(look_text(&LookStatus::Starting).1, Tone::Plain);
+        assert_eq!(
+            look_text(&LookStatus::Following),
+            ("following the mouse".to_owned(), Tone::Good)
+        );
+        assert!(look_text(&LookStatus::PausedWindow).0.contains("window"));
+        assert!(
+            look_text(&LookStatus::PausedSim)
+                .0
+                .contains("sim has the camera")
+        );
+        let (text, tone) = look_text(&LookStatus::Impossible("too old".to_owned()));
+        assert!(text.contains("too old"));
+        assert_eq!(tone, Tone::Warn);
     }
 
     #[test]

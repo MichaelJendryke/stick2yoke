@@ -1,9 +1,10 @@
 [package]
 name = "stick2yoke"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.94"
 description = "The left stick of a PS5 controller sets the turning speed of the yoke in MSFS 2024"
+license = "MIT"
 publish = false
 
 [dependencies]
@@ -16,6 +17,8 @@ thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
 libloading = "0.9"
+# The cursor and the window in front. The same version the controller library brings in.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # The format eframe stores the settings in. Used to test that old settings files load.

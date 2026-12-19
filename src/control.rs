@@ -11,6 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::dualsense::{DualSenseSource, Link, Report, ReportKind};
+use crate::look::{CAMERA_BLOCK_SIZE, CameraLink, CameraSeat, LookStatus, MouseLook};
+use crate::mouse::{Pointer, SystemPointer};
 use crate::rate::{RumbleStrength, Settings, SimAxes, Stick, Turn, Yoke, YokeEngine};
 use crate::simlink::{SimLink, SimLinkError, SimReadings, SimState};
 
@@ -53,6 +55,29 @@ pub trait Simulator {
 
     /// The newest values read from the sim. `None` while they are not known.
     fn readings(&self) -> Option<SimReadings>;
+
+    // The sim's add-on camera, for the camera that follows the mouse. A sim without
+    // one, as on systems other than Windows, keeps these as they are.
+
+    /// How the add-on camera stands.
+    fn camera_link(&self) -> CameraLink {
+        CameraLink::Unavailable("this build cannot reach the sim's camera".to_owned())
+    }
+
+    /// Where the sim's own camera sat when the add-on camera was last asked for.
+    /// `None` until the sim has answered.
+    fn camera_seat(&self) -> Option<CameraSeat> {
+        None
+    }
+
+    /// Asks where the sim's own camera sits, then asks for the add-on camera.
+    fn start_camera(&mut self) {}
+
+    /// Sets the add-on camera from a block of camera settings.
+    fn place_camera(&mut self, _block: &[u8; CAMERA_BLOCK_SIZE]) {}
+
+    /// Hands the add-on camera back.
+    fn stop_camera(&mut self) {}
 }
 
 /// State of the controller, shown in the window.
@@ -82,6 +107,7 @@ pub struct Status {
     sim: SimState,
     flight: Option<SimReadings>,
     motion: Motion,
+    look: LookStatus,
 }
 
 impl Status {
@@ -90,12 +116,14 @@ impl Status {
         sim: SimState,
         flight: Option<SimReadings>,
         motion: Motion,
+        look: LookStatus,
     ) -> Self {
         Self {
             controller,
             sim,
             flight,
             motion,
+            look,
         }
     }
 
@@ -105,7 +133,13 @@ impl Status {
             SimState::Waiting("starting".to_owned()),
             None,
             Motion::default(),
+            LookStatus::Off,
         )
+    }
+
+    /// What the camera that follows the mouse is doing.
+    pub fn look(&self) -> &LookStatus {
+        &self.look
     }
 
     pub fn controller(&self) -> &ControllerState {
@@ -155,12 +189,17 @@ struct LastReport {
     link: Link,
 }
 
-/// One round after the other: stick and flight values in, yoke position out.
-pub struct ControlLoop<S, M> {
+/// One round after the other: stick and flight values in, yoke position out. Then,
+/// apart from that, the camera that follows the mouse.
+pub struct ControlLoop<S, M, P> {
     source: S,
     sim: M,
+    pointer: P,
     engine: YokeEngine,
+    look: MouseLook,
     stick: Stick,
+    /// Whether the controller's touchpad is pressed down.
+    touchpad: bool,
     last_report: Option<LastReport>,
     /// The values the sim has, as far as this program knows. `None` forces a send.
     last_sent: Option<SimAxes>,
@@ -168,13 +207,16 @@ pub struct ControlLoop<S, M> {
     last_round: Instant,
 }
 
-impl<S: StickSource, M: Simulator> ControlLoop<S, M> {
-    pub fn new(source: S, sim: M, now: Instant) -> Self {
+impl<S: StickSource, M: Simulator, P: Pointer> ControlLoop<S, M, P> {
+    pub fn new(source: S, sim: M, pointer: P, now: Instant) -> Self {
         Self {
             source,
             sim,
+            pointer,
             engine: YokeEngine::default(),
+            look: MouseLook::default(),
             stick: Stick::REST,
+            touchpad: false,
             last_report: None,
             // The sim's yoke is taken to be at neutral, so nothing is sent until the
             // stick is moved or pressed.
@@ -230,6 +272,15 @@ impl<S: StickSource, M: Simulator> ControlLoop<S, M> {
         };
         self.source.rumble(wanted_rumble(settings, flight), now);
 
+        // The camera that follows the mouse runs after the yoke part and apart from it.
+        let look = self.look.round(
+            now,
+            &settings.mouse_look,
+            self.touchpad,
+            &mut self.sim,
+            &mut self.pointer,
+        );
+
         Status::new(
             controller,
             sim,
@@ -239,7 +290,13 @@ impl<S: StickSource, M: Simulator> ControlLoop<S, M> {
                 turn,
                 standing_aside,
             },
+            look,
         )
+    }
+
+    /// Hands back what the program holds in the sim. For when the program closes.
+    pub fn shut_down(&mut self) {
+        self.look.shut_down(&mut self.sim);
     }
 
     fn read_stick(&mut self, now: Instant) -> ControllerState {
@@ -260,6 +317,7 @@ impl<S: StickSource, M: Simulator> ControlLoop<S, M> {
             }
             ControllerPoll::Report(report) => {
                 self.stick = report.stick();
+                self.touchpad = report.touchpad_pressed();
                 self.last_report = Some(LastReport {
                     at: now,
                     kind: report.kind(),
@@ -272,6 +330,7 @@ impl<S: StickSource, M: Simulator> ControlLoop<S, M> {
 
     fn forget_stick(&mut self) {
         self.stick = Stick::REST;
+        self.touchpad = false;
         self.last_report = None;
     }
 
@@ -374,14 +433,19 @@ pub fn spawn(shared: Arc<Shared>) -> io::Result<JoinHandle<()>> {
         .name("control".to_owned())
         .spawn(move || {
             let start = Instant::now();
-            let mut control =
-                ControlLoop::new(DualSenseSource::new(start), SimLink::new(start), start);
+            let mut control = ControlLoop::new(
+                DualSenseSource::new(start),
+                SimLink::new(start),
+                SystemPointer,
+                start,
+            );
             while !shared.stop_requested() {
                 let now = Instant::now();
                 let status = control.round(now, &shared.settings());
                 shared.publish(status, now);
                 thread::sleep(ROUND);
             }
+            control.shut_down();
         })
 }
 
@@ -391,6 +455,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::mouse::SimWindow;
     use crate::rate::{Airspeed, Deflection, ReturnStrength, SimAxisValue};
 
     /// A controller that says whatever the test last put in, and notes the rumble it
@@ -418,6 +483,10 @@ mod tests {
         readings: Option<SimReadings>,
         fail_sends: bool,
         sent: Vec<SimAxes>,
+        camera: CameraLink,
+        camera_started: usize,
+        camera_stopped: usize,
+        camera_placed: usize,
     }
 
     struct FakeSimLink(Rc<RefCell<FakeSim>>);
@@ -439,11 +508,50 @@ mod tests {
         fn readings(&self) -> Option<SimReadings> {
             self.0.borrow().readings
         }
+
+        fn camera_link(&self) -> CameraLink {
+            self.0.borrow().camera.clone()
+        }
+
+        fn camera_seat(&self) -> Option<CameraSeat> {
+            Some(CameraSeat::AT_EYE_POINT)
+        }
+
+        fn start_camera(&mut self) {
+            self.0.borrow_mut().camera_started += 1;
+        }
+
+        fn place_camera(&mut self, _block: &[u8; CAMERA_BLOCK_SIZE]) {
+            self.0.borrow_mut().camera_placed += 1;
+        }
+
+        fn stop_camera(&mut self) {
+            self.0.borrow_mut().camera_stopped += 1;
+        }
+    }
+
+    /// A screen with the sim's window in front, and a cursor that stays where it is put.
+    struct FakePointer {
+        cursor: (i32, i32),
+    }
+
+    impl Pointer for FakePointer {
+        fn sim_window_in_front(&mut self) -> Option<SimWindow> {
+            SimWindow::new((960, 540), 1920)
+        }
+
+        fn cursor(&mut self) -> Option<(i32, i32)> {
+            Some(self.cursor)
+        }
+
+        fn move_cursor(&mut self, to: (i32, i32)) {
+            self.cursor = to;
+        }
     }
 
     /// The loop with a fake controller and a fake sim, and a clock the test advances.
     struct Bench {
-        control: ControlLoop<FakeSource, FakeSimLink>,
+        control: ControlLoop<FakeSource, FakeSimLink, FakePointer>,
         controller: Rc<RefCell<FakeController>>,
         sim: Rc<RefCell<FakeSim>>,
         settings: Settings,
@@ -461,6 +569,10 @@ mod tests {
                 readings: None,
                 fail_sends: false,
                 sent: Vec::new(),
+                camera: CameraLink::Free,
+                camera_started: 0,
+                camera_stopped: 0,
+                camera_placed: 0,
             }));
             let now = Instant::now();
             let settings = Settings::plain(50.0);
@@ -468,6 +580,7 @@ mod tests {
                 control: ControlLoop::new(
                     FakeSource(Rc::clone(&controller)),
                     FakeSimLink(Rc::clone(&sim)),
+                    FakePointer { cursor: (200, 200) },
                     now,
                 ),
                 controller,
@@ -1018,6 +1131,107 @@ mod tests {
 
         assert!(status.standing_aside());
         assert_eq!(bench.rumble(), bench.settings.stall_rumble);
+    }
+
+    /// A report with the stick at rest and the touchpad pressed or not.
+    fn touchpad(pressed: bool) -> ControllerPoll {
+        ControllerPoll::Report(
+            Report::new(Stick::REST, ReportKind::Full, Link::Cable).with_touchpad(pressed),
+        )
+    }
+
+    #[test]
+    fn the_mouse_part_is_off_unless_its_box_is_ticked() {
+        let mut bench = Bench::connected();
+        bench.set_controller(touchpad(true));
+
+        let status = bench.run(10);
+
+        assert_eq!(status.look(), &LookStatus::Off);
+        assert_eq!(bench.sim.borrow().camera_started, 0);
+        assert_eq!(bench.control.pointer.cursor, (200, 200));
+    }
+
+    #[test]
+    fn a_touchpad_press_switches_the_camera_on_and_off() {
+        let mut bench = Bench::connected();
+        bench.settings.mouse_look.enabled = true;
+        bench.set_controller(touchpad(false));
+        let ready = bench.run(1);
+
+        bench.set_controller(touchpad(true));
+        let starting = bench.run(1);
+        bench.sim.borrow_mut().camera = CameraLink::Ours {
+            sim_controlled: false,
+        };
+        let following = bench.run(5);
+        bench.set_controller(touchpad(false));
+        bench.run(1);
+        bench.set_controller(touchpad(true));
+        let off_again = bench.run(1);
+
+        assert_eq!(ready.look(), &LookStatus::Ready);
+        assert_eq!(starting.look(), &LookStatus::Starting);
+        assert_eq!(following.look(), &LookStatus::Following);
+        assert_eq!(bench.control.pointer.cursor, (960, 540));
+        assert_eq!(off_again.look(), &LookStatus::Ready);
+        let sim = bench.sim.borrow();
+        assert_eq!(sim.camera_started, 1);
+        assert_eq!(sim.camera_placed, 1);
+        assert_eq!(sim.camera_stopped, 1);
+    }
+
+    #[test]
+    fn the_mouse_part_leaves_the_yoke_part_alone() {
+        let mut bench = Bench::connected();
+        bench.settings.mouse_look.enabled = true;
+        bench.set_controller(ControllerPoll::Report(
+            Report::new(
+                Stick::new(Deflection::new(1.0), Deflection::new(0.0), false),
+                ReportKind::Full,
+                Link::Cable,
+            )
+            .with_touchpad(true),
+        ));
+        bench.sim.borrow_mut().camera = CameraLink::Ours {
+            sim_controlled: false,
+        };
+
+        let status = bench.run(100);
+
+        assert_eq!(status.look(), &LookStatus::Following);
+        assert!((status.yoke().roll().value() - 0.5).abs() < 1e-3);
+        assert!(!bench.sent().is_empty());
+    }
+
+    #[test]
+    fn a_lost_controller_is_not_a_held_touchpad() {
+        let mut bench = Bench::connected();
+        bench.settings.mouse_look.enabled = true;
+        bench.set_controller(touchpad(true));
+        bench.run(1);
+
+        // The controller goes away with the touchpad down and comes back with it down:
+        // that is a new press.
+        bench.set_controller(ControllerPoll::Missing);
+        bench.run(1);
+        bench.set_controller(touchpad(true));
+        bench.run(1);
+
+        assert_eq!(bench.sim.borrow().camera_started, 1);
+        assert_eq!(bench.sim.borrow().camera_stopped, 1);
+    }
+
+    #[test]
+    fn closing_hands_the_camera_back() {
+        let mut bench = Bench::connected();
+        bench.settings.mouse_look.enabled = true;
+        bench.set_controller(touchpad(true));
+        bench.run(1);
+
+        bench.control.shut_down();
+
+        assert_eq!(bench.sim.borrow().camera_stopped, 1);
     }
 
     #[test]
