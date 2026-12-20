@@ -17,6 +17,7 @@ use crate::rate::{
     AxisSettings, DeadZone, MaxSpeed, ReturnStrength, RumbleStrength, Settings, TurnSpeed, Yoke,
 };
 use crate::simlink::{SimReadings, SimState};
+use crate::trim::{TrimPosition, TrimReadings};
 
 /// Name of the program: window title and name of the folder the settings are kept in.
 pub const APP_NAME: &str = "stick2yoke";
@@ -92,6 +93,8 @@ pub fn draw(ui: &mut egui::Ui, status: &Status, settings: &mut Settings, loop_st
 
                 status_rows(ui, status, loop_stopped);
                 ui.separator();
+                trim_view(ui, status.trim());
+                ui.separator();
                 axis_controls(
                     ui,
                     "Roll",
@@ -139,6 +142,17 @@ const ROLL_WORDS: DirectionWords = DirectionWords {
 const PITCH_WORDS: DirectionWords = DirectionWords {
     negative: "forward",
     positive: "back",
+};
+
+/// The elevator trim.
+const ELEVATOR_TRIM_WORDS: DirectionWords = DirectionWords {
+    negative: "nose down",
+    positive: "nose up",
+};
+/// The aileron and the rudder trim.
+const SIDE_TRIM_WORDS: DirectionWords = DirectionWords {
+    negative: "left",
+    positive: "right",
 };
 
 /// A signed percentage as words: `-12.3` becomes "12 % per second left".
@@ -254,6 +268,14 @@ fn lever_percent_text(percent: Option<f32>) -> String {
     }
 }
 
+/// A trim position as words, in whole percent of its travel.
+fn trim_text(position: Option<TrimPosition>, words: &DirectionWords) -> String {
+    match position {
+        Some(position) => signed_text(position.percent(), "%", words),
+        None => "not known".to_owned(),
+    }
+}
+
 fn status_row(ui: &mut egui::Ui, name: &str, (text, tone): (String, Tone)) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{name}:"));
@@ -284,6 +306,31 @@ fn status_rows(ui: &mut egui::Ui, status: &Status, loop_stopped: bool) {
     }
 }
 
+/// Where the three trims are, as the sim reports them: a bar and words for each. The
+/// bar fills from its middle, to the right for nose up and for right.
+fn trim_view(ui: &mut egui::Ui, trim: Option<TrimReadings>) {
+    ui.strong("Trim");
+    let rows = [
+        (
+            "Elevator",
+            trim.map(TrimReadings::elevator),
+            &ELEVATOR_TRIM_WORDS,
+        ),
+        ("Aileron", trim.map(TrimReadings::aileron), &SIDE_TRIM_WORDS),
+        ("Rudder", trim.map(TrimReadings::rudder), &SIDE_TRIM_WORDS),
+    ];
+    settings_grid("trim").show(ui, |ui| {
+        for (name, position, words) in rows {
+            ui.label(name);
+            ui.horizontal(|ui| {
+                centred_bar(ui, position.map_or(0.0, TrimPosition::share));
+                ui.label(trim_text(position, words));
+            });
+            ui.end_row();
+        }
+    });
+}
+
 fn axis_controls(
     ui: &mut egui::Ui,
     title: &str,
@@ -309,7 +356,7 @@ fn axis_controls(
 
         ui.label("Turning now");
         ui.horizontal(|ui| {
-            speed_bar(ui, turn.share_of(axis.max_speed));
+            centred_bar(ui, turn.share_of(axis.max_speed));
             ui.label(signed_text(
                 turn.percent_per_second(),
                 "% per second",
@@ -461,8 +508,8 @@ fn mouse_controls(ui: &mut egui::Ui, mouse_look: &mut MouseLookSettings) {
 }
 
 /// A bar that fills from its middle: to the left for negative, to the right for
-/// positive. `share` is -1.0 to 1.0, full stick fills one half.
-fn speed_bar(ui: &mut egui::Ui, share: f32) {
+/// positive. `share` is -1.0 to 1.0, and 1.0 fills one half.
+fn centred_bar(ui: &mut egui::Ui, share: f32) {
     let (rect, _response) = ui.allocate_exact_size(BAR_SIZE, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
@@ -541,6 +588,29 @@ mod tests {
         assert_eq!(signed_text(34.0, "%", &ROLL_WORDS), "34 % right");
         assert_eq!(signed_text(-5.0, "%", &PITCH_WORDS), "5 % forward");
         assert_eq!(signed_text(80.6, "%", &PITCH_WORDS), "81 % back");
+    }
+
+    fn trim(share: f32) -> Option<TrimPosition> {
+        TrimPosition::from_share(share)
+    }
+
+    #[test]
+    fn a_trim_is_shown_in_whole_percent_with_its_direction() {
+        assert_eq!(trim_text(trim(0.123), &ELEVATOR_TRIM_WORDS), "12 % nose up");
+        assert_eq!(
+            trim_text(trim(-0.4), &ELEVATOR_TRIM_WORDS),
+            "40 % nose down"
+        );
+        assert_eq!(trim_text(trim(0.03), &SIDE_TRIM_WORDS), "3 % right");
+        assert_eq!(trim_text(trim(-1.0), &SIDE_TRIM_WORDS), "100 % left");
+    }
+
+    #[test]
+    fn a_trim_at_rest_is_plain_zero_and_a_missing_one_is_not_known() {
+        assert_eq!(trim_text(trim(0.0), &ELEVATOR_TRIM_WORDS), "0 %");
+        assert_eq!(trim_text(trim(-0.004), &SIDE_TRIM_WORDS), "0 %");
+        assert_eq!(trim_text(None, &ELEVATOR_TRIM_WORDS), "not known");
+        assert_eq!(trim_text(None, &SIDE_TRIM_WORDS), "not known");
     }
 
     #[test]

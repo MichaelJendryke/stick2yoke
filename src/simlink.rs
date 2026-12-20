@@ -128,6 +128,7 @@ mod message {
     use crate::levers::LeverReadings;
     use crate::look::{CAMERA_BLOCK_SIZE, CameraLink, CameraSeat};
     use crate::rate::Airspeed;
+    use crate::trim::{TrimPosition, TrimReadings};
 
     // Message numbers from `SimConnect.h` of the developer kit (`SIMCONNECT_RECV_ID`).
     /// `SIMCONNECT_RECV_ID_EXCEPTION`: the sim reports an error.
@@ -171,6 +172,8 @@ mod message {
     pub const CAMERA_STATE_REQUEST: u32 = 2;
     /// The number this program gives its request for the lever positions.
     pub const LEVERS_REQUEST: u32 = 3;
+    /// The number this program gives its request for the trim positions.
+    pub const TRIM_REQUEST: u32 = 4;
     /// `SIMCONNECT_EXCEPTION_CAMERA_API`: the sim refuses something about the camera.
     pub const COMPLAINT_CAMERA: u32 = 46;
 
@@ -187,6 +190,8 @@ mod message {
         CameraState(i32),
         /// Where the power and propeller levers are.
         Levers(LeverReadings),
+        /// Where the three trims are.
+        Trim(TrimReadings),
         /// Where the sim's camera sits, the answer to a question.
         CameraSeat(CameraSeat),
         /// Who has the add-on camera.
@@ -232,12 +237,22 @@ mod message {
         Some(LeverReadings::new(power as f32, propeller as f32))
     }
 
+    /// The trim positions arrive as three 64-bit numbers, each a share of the trim's
+    /// travel from -1 to 1: elevator, aileron, rudder.
+    fn decode_trim(bytes: &[u8]) -> Option<TrimReadings> {
+        // Shares fit an f32 with room to spare.
+        let position =
+            |index: usize| TrimPosition::from_share(f64_at(bytes, VALUES_AT + index * 8)? as f32);
+        Some(TrimReadings::new(position(0)?, position(1)?, position(2)?))
+    }
+
     fn decode_values(bytes: &[u8]) -> Option<Message> {
         match u32_at(bytes, REQUEST_AT)? {
             READINGS_REQUEST => decode_readings(bytes).map(Message::Readings),
             // The camera state arrives as one 32-bit number.
             CAMERA_STATE_REQUEST => i32_at(bytes, VALUES_AT).map(Message::CameraState),
             LEVERS_REQUEST => decode_levers(bytes).map(Message::Levers),
+            TRIM_REQUEST => decode_trim(bytes).map(Message::Trim),
             _ => None,
         }
     }
@@ -294,6 +309,7 @@ mod windows {
     use crate::levers::{Lever, LeverReadings, SimLeverValue};
     use crate::look::{CAMERA_BLOCK_PARTS, CAMERA_BLOCK_SIZE, CameraLink, CameraSeat};
     use crate::rate::{SimAxes, SimAxisValue};
+    use crate::trim::TrimReadings;
 
     const LIBRARY_NAME: &str = "SimConnect.dll";
     /// Name of the environment variable the developer kit's installer sets.
@@ -340,6 +356,17 @@ mod windows {
     ];
     /// The number this program gives its set of lever positions.
     const LEVERS_DEFINITION: u32 = 3;
+    /// The trim positions read from the sim, each as a share of its travel from -1 to
+    /// 1 with 0 as no trim. The order is the order `message::decode` reads them in.
+    /// For the elevator the value is used that keeps 0 at no trim also when the trim
+    /// goes further one way than the other.
+    const TRIM_VALUES: [(&CStr, &CStr); 3] = [
+        (c"ELEVATOR TRIM PCT EX2", c"percent over 100"),
+        (c"AILERON TRIM PCT", c"percent over 100"),
+        (c"RUDDER TRIM PCT", c"percent over 100"),
+    ];
+    /// The number this program gives its set of trim positions.
+    const TRIM_DEFINITION: u32 = 4;
     /// The number this program gives the sim's camera state, which it reads and writes.
     const CAMERA_STATE_DEFINITION: u32 = 2;
     const CAMERA_STATE_VALUE: &CStr = c"CAMERA STATE";
@@ -845,6 +872,25 @@ mod windows {
             Ok(())
         }
 
+        /// Asks the sim to send the three trim positions every frame. Kept apart from
+        /// the other values, so trouble here cannot disturb them. The trims are only
+        /// shown: if the sim does not take this, the window says they are not known.
+        fn ask_for_trim(&self, connection: &Connection) {
+            for value in TRIM_VALUES {
+                if self.add_value(connection, TRIM_DEFINITION, value, DATATYPE_FLOAT64) < 0 {
+                    return;
+                }
+            }
+            // Not used: without the request no trim positions arrive, and that is
+            // what the window then shows.
+            let _ = self.request_values(
+                connection,
+                message::TRIM_REQUEST,
+                TRIM_DEFINITION,
+                PERIOD_VISUAL_FRAME,
+            );
+        }
+
         fn disconnect(&self, connection: Connection) {
             // SAFETY: the handle came from a successful open, and taking the connection
             // by value means it is closed exactly once. A failure to close leaves
@@ -941,6 +987,8 @@ mod windows {
         levers: Option<(LeverReadings, Instant)>,
         /// Why the levers cannot be used on this connection, if so.
         lever_trouble: Option<String>,
+        /// The newest trim positions from the sim and when they came.
+        trim: Option<(TrimReadings, Instant)>,
         camera: CameraSide,
     }
 
@@ -954,6 +1002,7 @@ mod windows {
                 readings: None,
                 levers: None,
                 lever_trouble: None,
+                trim: None,
                 camera: CameraSide::default(),
             }
         }
@@ -967,6 +1016,7 @@ mod windows {
             self.readings = None;
             self.levers = None;
             self.lever_trouble = None;
+            self.trim = None;
             self.camera = CameraSide::default();
         }
 
@@ -989,6 +1039,8 @@ mod windows {
                         .clone()
                         .and_then(|()| library.prepare_levers(&connection))
                         .err();
+                    self.trim = None;
+                    library.ask_for_trim(&connection);
                     self.camera = CameraSide::default();
                     if let Some(camera) = &library.camera {
                         self.camera.broken = view
@@ -1011,6 +1063,9 @@ mod windows {
             if self.levers.is_some_and(|(_, at)| old(at)) {
                 self.levers = None;
             }
+            if self.trim.is_some_and(|(_, at)| old(at)) {
+                self.trim = None;
+            }
         }
 
         /// The open connection together with the camera functions, when both exist.
@@ -1023,10 +1078,11 @@ mod windows {
     impl Simulator for SimLink {
         fn maintain(&mut self, now: Instant) -> SimState {
             if let (Some(library), Some(connection)) = (&self.library, &self.connection) {
-                let (state, readings, levers, camera) = (
+                let (state, readings, levers, trim, camera) = (
                     &mut self.state,
                     &mut self.readings,
                     &mut self.levers,
+                    &mut self.trim,
                     &mut self.camera,
                 );
                 let closing = library.read_messages(connection, &mut |message| match message {
@@ -1047,6 +1103,7 @@ mod windows {
                     }
                     Message::Readings(newest) => *readings = Some((newest, now)),
                     Message::Levers(newest) => *levers = Some((newest, now)),
+                    Message::Trim(newest) => *trim = Some((newest, now)),
                     Message::CameraState(number) => camera.state = Some(number),
                     Message::CameraSeat(seat) => {
                         // Only the answer to the question asked when starting counts.
@@ -1108,6 +1165,10 @@ mod windows {
 
         fn lever_trouble(&self) -> Option<String> {
             self.lever_trouble.clone()
+        }
+
+        fn trim_readings(&self) -> Option<TrimReadings> {
+            self.trim.map(|(trim, _)| trim)
         }
 
         fn send_lever(
@@ -1227,11 +1288,13 @@ mod other {
 #[cfg(test)]
 mod tests {
     use super::message::{
-        CAMERA_STATE_REQUEST, COMPLAINT_CAMERA, LEVERS_REQUEST, Message, READINGS_REQUEST, decode,
+        CAMERA_STATE_REQUEST, COMPLAINT_CAMERA, LEVERS_REQUEST, Message, READINGS_REQUEST,
+        TRIM_REQUEST, decode,
     };
     use super::*;
     use crate::levers::LeverReadings;
     use crate::look::{CameraLink, CameraSeat, MouseLookSettings, ViewDirection, camera_block};
+    use crate::trim::{TrimPosition, TrimReadings};
 
     /// A message as the sim sends it: size, version, message number, then the body.
     fn message(id: u32, body: &[u8]) -> Vec<u8> {
@@ -1401,6 +1464,29 @@ mod tests {
             Message::Levers(LeverReadings::new(-30.0, 0.0))
         );
         assert_eq!(decode(&cut), Message::Other);
+    }
+
+    fn trim(share: f32) -> TrimPosition {
+        TrimPosition::from_share(share).expect("a number is a trim position")
+    }
+
+    #[test]
+    fn decodes_the_trim_positions_in_the_order_elevator_aileron_rudder() {
+        let trims = values_message(TRIM_REQUEST, &[0.25, -0.5, 0.03]);
+
+        assert_eq!(
+            decode(&trims),
+            Message::Trim(TrimReadings::new(trim(0.25), trim(-0.5), trim(0.03)))
+        );
+    }
+
+    #[test]
+    fn trim_positions_that_are_cut_short_or_no_numbers_are_not_read() {
+        let cut = values_message(TRIM_REQUEST, &[0.25, -0.5]);
+        let broken = values_message(TRIM_REQUEST, &[0.25, f64::NAN, 0.03]);
+
+        assert_eq!(decode(&cut), Message::Other);
+        assert_eq!(decode(&broken), Message::Other);
     }
 
     #[test]

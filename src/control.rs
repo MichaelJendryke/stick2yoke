@@ -16,6 +16,7 @@ use crate::look::{CAMERA_BLOCK_SIZE, CameraLink, CameraSeat, LookStatus, MouseLo
 use crate::mouse::{Pointer, SystemPointer};
 use crate::rate::{RumbleStrength, Settings, SimAxes, Stick, Turn, Yoke, YokeEngine};
 use crate::simlink::{SimLink, SimLinkError, SimReadings, SimState};
+use crate::trim::TrimReadings;
 
 /// Time between two rounds of the loop.
 const ROUND: Duration = Duration::from_millis(10);
@@ -80,6 +81,12 @@ pub trait Simulator {
     /// Hands the add-on camera back.
     fn stop_camera(&mut self) {}
 
+    /// Where the sim says the three trims are. `None` while that is not known, and
+    /// with a sim that does not report them, as on systems other than Windows.
+    fn trim_readings(&self) -> Option<TrimReadings> {
+        None
+    }
+
     // The power and propeller levers. A sim that does not report them, as on systems
     // other than Windows, keeps these as they are.
 
@@ -139,6 +146,7 @@ pub struct Status {
     look: LookStatus,
     levers: LeverStatus,
     lever_readings: Option<LeverReadings>,
+    trim: Option<TrimReadings>,
 }
 
 impl Status {
@@ -157,7 +165,20 @@ impl Status {
             look,
             levers: LeverStatus::Off,
             lever_readings: None,
+            trim: None,
         }
+    }
+
+    /// The same status with where the sim says the three trims are.
+    #[must_use]
+    pub fn with_trim(mut self, trim: Option<TrimReadings>) -> Self {
+        self.trim = trim;
+        self
+    }
+
+    /// Where the sim says the three trims are. `None` while that is not known.
+    pub fn trim(&self) -> Option<TrimReadings> {
+        self.trim
     }
 
     /// The same status with what the lever part is doing and where the sim says the
@@ -347,6 +368,7 @@ impl<S: StickSource, M: Simulator, P: Pointer> ControlLoop<S, M, P> {
             look,
         )
         .with_levers(levers, self.sim.lever_readings())
+        .with_trim(self.sim.trim_readings())
     }
 
     /// Hands back what the program holds in the sim. For when the program closes.
@@ -546,6 +568,7 @@ mod tests {
         levers: Option<LeverReadings>,
         cockpit: Option<bool>,
         levers_sent: Vec<(Lever, i32)>,
+        trim: Option<TrimReadings>,
     }
 
     struct FakeSimLink(Rc<RefCell<FakeSim>>);
@@ -590,6 +613,10 @@ mod tests {
 
         fn lever_readings(&self) -> Option<LeverReadings> {
             self.0.borrow().levers
+        }
+
+        fn trim_readings(&self) -> Option<TrimReadings> {
+            self.0.borrow().trim
         }
 
         fn cockpit_view(&self) -> Option<bool> {
@@ -659,6 +686,7 @@ mod tests {
                 levers: None,
                 cockpit: None,
                 levers_sent: Vec::new(),
+                trim: None,
             }));
             let now = Instant::now();
             let settings = Settings::plain(50.0);
@@ -1329,6 +1357,22 @@ mod tests {
         bench.sim.borrow_mut().levers = Some(LeverReadings::new(50.0, 100.0));
         bench.sim.borrow_mut().cockpit = Some(true);
         bench
+    }
+
+    #[test]
+    fn the_status_carries_the_trims_once_the_sim_reports_them() {
+        let position = |share: f32| {
+            crate::trim::TrimPosition::from_share(share).expect("a number is a trim position")
+        };
+        let trims = TrimReadings::new(position(0.12), position(0.0), position(-0.03));
+        let mut bench = Bench::connected();
+
+        let before = bench.run(1);
+        bench.sim.borrow_mut().trim = Some(trims);
+        let after = bench.run(1);
+
+        assert_eq!(before.trim(), None);
+        assert_eq!(after.trim(), Some(trims));
     }
 
     #[test]

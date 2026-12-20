@@ -12,6 +12,7 @@ Microsoft Flight Simulator 2024, instead of its position.
 * Works for roll (left/right) and pitch (forward/back).
 * The right stick moves the power lever the same way, and with R1 held the propeller
   lever: a small push moves it slowly, a full push fast, and it stays where it is.
+* The window shows where the elevator, aileron and rudder trims are.
 * Experimental: the cockpit camera follows the mouse while the cursor stays in the
   middle for clicking.
 
@@ -53,6 +54,9 @@ Airspeed, Autopilot:: what the program reads from the sim. "Not known" means the
   sends nothing, as in the menus.
 Levers:: whether the right stick moves the levers right now, and if not, why.
 Camera:: what the camera that follows the mouse is doing, and if it cannot work, why.
+Trim:: where the sim says the elevator, aileron and rudder trims are, in percent of
+  their travel from no trim, as a bar and in words. The program only shows the trims,
+  it does not move them. "Not known" means the sim sends no value.
 Speed at full stick:: how fast the yoke turns with the stick fully pushed.
   100 % per second takes the yoke from neutral to its stop in one second.
 Reverse:: tick it if an axis moves the wrong way.
@@ -184,6 +188,11 @@ axis inputs. Found in flight: a positive value turns the yoke left or pushes it
 forward. Since 0.3.1 that is built in, and Reverse turns an axis the other way.
 Settings saved by an older version are carried over so that each axis keeps its
 direction: a Reverse box that had to be ticked is now unticked.
+
+The Trim block reads `ELEVATOR TRIM PCT EX2`, `AILERON TRIM PCT` and
+`RUDDER TRIM PCT`. The sim's documentation gives their range but not which sign means
+which side. Built in: positive is nose up for the elevator and right for the other
+two. An add-on aircraft that keeps a trim to itself shows 0 % there.
 
 An add-on aircraft with an autopilot of its own may not tell the sim that it is on.
 The Autopilot line in the window shows what the program sees.

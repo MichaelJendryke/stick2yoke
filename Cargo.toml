@@ -1,6 +1,6 @@
 [package]
 name = "stick2yoke"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.94"
 description = "The left stick of a PS5 controller sets the turning speed of the yoke in MSFS 2024"
