@@ -5,7 +5,7 @@
 //! let go. The right stick alone moves the power lever. With R1 held it moves the
 //! propeller lever.
 //!
-//! Two speeds are set: one for the lightest push, right outside the stick's rest zone,
+//! Two speeds are set: one for the lightest push, right outside the stick's dead zone,
 //! and one for the full push. In between the speed follows a straight line.
 //!
 //! The lever positions are read from the sim. While the stick rests, a lever is where
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::control::Simulator;
-use crate::rate::{Deflection, MAX_STEP, Settings};
+use crate::rate::{Deflection, MAX_STEP, Settings, speed_for_push};
 
 /// How long the stick has to rest before a lever is taken to be where the sim reports
 /// it. Long enough for the sim to report back what it was last sent.
@@ -143,7 +143,7 @@ impl From<LeverSpeed> for f32 {
 pub struct LeverSettings {
     /// The right stick moves the levers. Starts off.
     pub enabled: bool,
-    /// The speed at the lightest push, right outside the stick's rest zone.
+    /// The speed at the lightest push, right outside the stick's dead zone.
     pub low_speed: LeverSpeed,
     /// The speed at full stick. Before 0.4.1 this was the only speed, called `speed`.
     #[serde(alias = "speed")]
@@ -162,19 +162,13 @@ impl Default for LeverSettings {
 
 impl LeverSettings {
     /// How fast a lever moves for a push of the stick. `push` is the deflection
-    /// outside the rest zone, -1.0 fully back to 1.0 fully forward.
+    /// outside the dead zone, -1.0 fully back to 1.0 fully forward.
     ///
     /// At rest the lever does not move. The lightest push moves it at the low speed,
     /// the full push at the high speed, and in between the speed follows a straight
     /// line. A low speed set above the high one counts as the high one.
     pub fn rate_at(&self, push: f32) -> LeverRate {
-        if push == 0.0 || push.is_nan() {
-            return LeverRate::STOPPED;
-        }
-        let size = push.abs().min(1.0);
-        let high = self.high_speed.0;
-        let low = self.low_speed.0.min(high);
-        LeverRate(push.signum() * (low + (high - low) * size))
+        LeverRate(speed_for_push(push, self.low_speed.0, self.high_speed.0))
     }
 }
 
@@ -693,7 +687,7 @@ mod tests {
         bench.settings.levers.low_speed = LeverSpeed::from_percent_per_second(10.0);
         bench.settle();
 
-        // Just outside the rest zone, for one second.
+        // Just outside the dead zone, for one second.
         bench.run(100, 0.11, false);
 
         let way = bench.sim.power() - 50.0;

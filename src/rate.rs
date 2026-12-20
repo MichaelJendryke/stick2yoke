@@ -97,7 +97,7 @@ impl DeadZone {
 
     /// Cuts the dead zone out and stretches the rest over the full range. The result
     /// starts at zero at the edge of the dead zone and still reaches 1 at full stick,
-    /// so the turning speed has no jump.
+    /// so a speed that starts from nothing has no jump.
     pub fn apply(self, deflection: Deflection) -> Deflection {
         let size = deflection.value().abs();
         if size <= self.0 {
@@ -166,6 +166,41 @@ impl From<MaxSpeed> for f32 {
     }
 }
 
+/// Turning speed of a yoke axis at the lightest push of the stick, right outside the
+/// dead zone. At nothing, the start value, the speed starts from nothing. Stored in
+/// settings as percent per second.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(from = "f32", into = "f32")]
+pub struct MinSpeed(f32);
+
+impl MinSpeed {
+    /// The speed starts from nothing.
+    pub const NONE: Self = Self(0.0);
+
+    pub fn from_percent_per_second(percent: f32) -> Self {
+        if percent.is_nan() {
+            return Self::NONE;
+        }
+        Self(percent.clamp(0.0, MaxSpeed::MAX_PERCENT) / 100.0)
+    }
+
+    pub fn percent_per_second(self) -> f32 {
+        self.0 * 100.0
+    }
+}
+
+impl From<f32> for MinSpeed {
+    fn from(percent: f32) -> Self {
+        Self::from_percent_per_second(percent)
+    }
+}
+
+impl From<MinSpeed> for f32 {
+    fn from(speed: MinSpeed) -> Self {
+        speed.percent_per_second()
+    }
+}
+
 /// Turning speed of a yoke axis right now, signed, as a share of the way from neutral
 /// to the stop per second.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -194,10 +229,29 @@ impl TurnSpeed {
     }
 }
 
-/// Turning speed for one axis: the stick deflection outside the dead zone, times the
-/// speed at full stick.
-pub fn turn_speed(deflection: Deflection, dead_zone: DeadZone, max: MaxSpeed) -> TurnSpeed {
-    TurnSpeed(dead_zone.apply(deflection).value() * max.0)
+/// The speed for a push of the stick. The yoke axes and the levers share it.
+///
+/// `push` is the deflection outside the dead zone, -1.0 to 1.0. At rest the speed is
+/// nothing. The lightest push gives `low`, the full push `high`, and in between the
+/// speed follows a straight line. A `low` above `high` counts as `high`. The result
+/// has the sign of the push.
+pub fn speed_for_push(push: f32, low: f32, high: f32) -> f32 {
+    if push == 0.0 || push.is_nan() {
+        return 0.0;
+    }
+    let low = low.min(high);
+    push.signum() * (low + (high - low) * push.abs().min(1.0))
+}
+
+/// Turning speed for one axis: nothing inside the dead zone, the axis' speed at light
+/// push right outside it, its speed at full stick at full stick, and a straight line
+/// in between.
+pub fn turn_speed(deflection: Deflection, dead_zone: DeadZone, axis: &AxisSettings) -> TurnSpeed {
+    TurnSpeed(speed_for_push(
+        dead_zone.apply(deflection).value(),
+        axis.min_speed.0,
+        axis.max_speed.0,
+    ))
 }
 
 /// Indicated airspeed in knots, as read from the sim.
@@ -410,10 +464,12 @@ impl AxisPosition {
     }
 }
 
-/// Settings of one yoke axis. Both fields are plain validated values, so they are public.
+/// Settings of one yoke axis. All fields are plain validated values, so they are public.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AxisSettings {
+    /// Turning speed at the lightest push of the stick. Starts at nothing.
+    pub min_speed: MinSpeed,
     /// Turning speed at full stick.
     pub max_speed: MaxSpeed,
     /// Send the mirrored value to the sim.
@@ -490,6 +546,7 @@ impl Settings {
     /// no return. The rest as it starts.
     pub(crate) fn plain(speed_percent: f32) -> Self {
         let axis = AxisSettings {
+            min_speed: MinSpeed::NONE,
             max_speed: MaxSpeed::from_percent_per_second(speed_percent),
             reverse: false,
         };
@@ -625,12 +682,12 @@ impl YokeEngine {
         let before = self.yoke;
         self.yoke = Yoke {
             roll: before.roll.advance(
-                turn_speed(stick.x(), settings.dead_zone, settings.roll.max_speed),
+                turn_speed(stick.x(), settings.dead_zone, &settings.roll),
                 back,
                 elapsed,
             ),
             pitch: before.pitch.advance(
-                turn_speed(stick.y(), settings.dead_zone, settings.pitch.max_speed),
+                turn_speed(stick.y(), settings.dead_zone, &settings.pitch),
                 back,
                 elapsed,
             ),
@@ -719,21 +776,35 @@ mod tests {
         );
     }
 
+    /// One yoke axis with this speed at full stick and none at the lightest push.
+    fn axis(max_percent: f32) -> AxisSettings {
+        axis_between(0.0, max_percent)
+    }
+
+    /// One yoke axis with both of its speeds set.
+    fn axis_between(min_percent: f32, max_percent: f32) -> AxisSettings {
+        AxisSettings {
+            min_speed: MinSpeed::from_percent_per_second(min_percent),
+            max_speed: MaxSpeed::from_percent_per_second(max_percent),
+            reverse: false,
+        }
+    }
+
     #[test]
     fn turn_speed_follows_deflection_and_setting() {
         let dead_zone = DeadZone::from_percent(0.0);
-        let max = MaxSpeed::from_percent_per_second(80.0);
+        let axis = axis(80.0);
 
         assert!(close(
-            turn_speed(Deflection::new(1.0), dead_zone, max).percent_per_second(),
+            turn_speed(Deflection::new(1.0), dead_zone, &axis).percent_per_second(),
             80.0
         ));
         assert!(close(
-            turn_speed(Deflection::new(-0.5), dead_zone, max).percent_per_second(),
+            turn_speed(Deflection::new(-0.5), dead_zone, &axis).percent_per_second(),
             -40.0
         ));
         assert_eq!(
-            turn_speed(Deflection::REST, dead_zone, max),
+            turn_speed(Deflection::REST, dead_zone, &axis),
             TurnSpeed::STOPPED
         );
     }
@@ -741,11 +812,92 @@ mod tests {
     #[test]
     fn turn_speed_as_share_of_the_setting() {
         let dead_zone = DeadZone::from_percent(0.0);
-        let max = MaxSpeed::from_percent_per_second(80.0);
+        let axis = axis(80.0);
 
-        let half_left = turn_speed(Deflection::new(-0.5), dead_zone, max);
+        let half_left = turn_speed(Deflection::new(-0.5), dead_zone, &axis);
 
-        assert!(close(half_left.share_of(max), -0.5));
+        assert!(close(half_left.share_of(axis.max_speed), -0.5));
+    }
+
+    #[test]
+    fn the_speed_for_a_push_runs_in_a_straight_line_between_the_two_speeds() {
+        assert_eq!(speed_for_push(0.0, 0.1, 0.4), 0.0);
+        assert!(close(speed_for_push(0.001, 0.1, 0.4), 0.1003));
+        assert!(close(speed_for_push(0.25, 0.1, 0.4), 0.175));
+        assert!(close(speed_for_push(0.5, 0.1, 0.4), 0.25));
+        assert!(close(speed_for_push(1.0, 0.1, 0.4), 0.4));
+        assert!(close(speed_for_push(-0.5, 0.1, 0.4), -0.25));
+        assert!(close(speed_for_push(-1.0, 0.1, 0.4), -0.4));
+    }
+
+    #[test]
+    fn the_speed_for_a_push_takes_the_odd_cases() {
+        // A low speed above the high one counts as the high one.
+        assert!(close(speed_for_push(0.001, 0.6, 0.4), 0.4));
+        // A push beyond full counts as full.
+        assert!(close(speed_for_push(3.0, 0.1, 0.4), 0.4));
+        // Something that is not a number counts as rest.
+        assert_eq!(speed_for_push(f32::NAN, 0.1, 0.4), 0.0);
+    }
+
+    #[test]
+    fn the_speed_at_light_push_is_limited_to_its_range() {
+        assert_eq!(MinSpeed::default(), MinSpeed::NONE);
+        assert_eq!(MinSpeed::from_percent_per_second(-5.0), MinSpeed::NONE);
+        assert_eq!(MinSpeed::from_percent_per_second(f32::NAN), MinSpeed::NONE);
+        assert!(close(
+            MinSpeed::from_percent_per_second(900.0).percent_per_second(),
+            200.0
+        ));
+        // Stored as a plain number through these two conversions.
+        let stored: f32 = MinSpeed::from_percent_per_second(12.0).into();
+        assert!(close(stored, 12.0));
+        assert!(close(MinSpeed::from(stored).percent_per_second(), 12.0));
+    }
+
+    #[test]
+    fn with_a_speed_at_light_push_an_axis_starts_at_it_right_outside_the_dead_zone() {
+        let dead_zone = DeadZone::from_percent(10.0);
+        let axis = axis_between(20.0, 80.0);
+
+        let inside = turn_speed(Deflection::new(0.09), dead_zone, &axis);
+        let just_outside = turn_speed(Deflection::new(0.101), dead_zone, &axis);
+        // Half way between the edge of the dead zone and full stick.
+        let half_way = turn_speed(Deflection::new(0.55), dead_zone, &axis);
+        let full_back = turn_speed(Deflection::new(-1.0), dead_zone, &axis);
+
+        assert_eq!(inside, TurnSpeed::STOPPED);
+        assert!(just_outside.percent_per_second() > 20.0);
+        assert!(just_outside.percent_per_second() < 20.2);
+        assert!((half_way.percent_per_second() - 50.0).abs() < 1e-3);
+        assert!(close(full_back.percent_per_second(), -80.0));
+    }
+
+    #[test]
+    fn without_a_speed_at_light_push_an_axis_starts_from_nothing_as_before() {
+        let dead_zone = DeadZone::from_percent(10.0);
+
+        let just_outside = turn_speed(Deflection::new(0.101), dead_zone, &axis(80.0));
+
+        assert!(just_outside.percent_per_second() > 0.0);
+        assert!(just_outside.percent_per_second() < 0.2);
+    }
+
+    #[test]
+    fn each_axis_has_its_own_speed_at_light_push() {
+        let mut settings = Settings::plain(50.0);
+        settings.dead_zone = DeadZone::from_percent(10.0);
+        settings.roll.min_speed = MinSpeed::from_percent_per_second(20.0);
+        let mut engine = YokeEngine::default();
+
+        // One second with the stick just outside the dead zone on both axes.
+        for _ in 0..100 {
+            engine.step(stick(0.11, 0.11, false), &settings, None, TICK);
+        }
+
+        let yoke = engine.yoke();
+        assert!(yoke.roll().percent() > 20.0 && yoke.roll().percent() < 21.0);
+        assert!(yoke.pitch().percent().abs() < 1.0);
     }
 
     #[test]
@@ -753,7 +905,7 @@ mod tests {
         let speed = turn_speed(
             Deflection::new(1.0),
             DeadZone::from_percent(0.0),
-            MaxSpeed::from_percent_per_second(100.0),
+            &axis(100.0),
         );
 
         let half =
@@ -769,7 +921,7 @@ mod tests {
         let speed = turn_speed(
             Deflection::new(1.0),
             DeadZone::from_percent(0.0),
-            MaxSpeed::from_percent_per_second(100.0),
+            &axis(100.0),
         );
         let right_stop =
             AxisPosition::NEUTRAL.advance(speed, ReturnRate::NONE, Duration::from_secs(2));
@@ -804,6 +956,8 @@ mod tests {
 
         assert!(close(settings.roll.max_speed.percent_per_second(), 50.0));
         assert!(close(settings.pitch.max_speed.percent_per_second(), 50.0));
+        assert_eq!(settings.roll.min_speed, MinSpeed::NONE);
+        assert_eq!(settings.pitch.min_speed, MinSpeed::NONE);
         assert!(close(settings.dead_zone.percent(), 10.0));
         assert!(!settings.roll.reverse);
         assert!(!settings.pitch.reverse);
@@ -881,7 +1035,7 @@ mod tests {
         let full = turn_speed(
             Deflection::new(1.0),
             DeadZone::from_percent(0.0),
-            MaxSpeed::from_percent_per_second(100.0),
+            &axis(100.0),
         );
         AxisPosition::NEUTRAL.advance(full, ReturnRate::NONE, Duration::from_secs_f32(value))
     }
@@ -962,7 +1116,7 @@ mod tests {
         let speed = turn_speed(
             Deflection::new(1.0),
             DeadZone::from_percent(0.0),
-            MaxSpeed::from_percent_per_second(50.0),
+            &axis(50.0),
         );
         let back =
             ReturnStrength::from_percent_per_second(200.0).rate_at(Airspeed::from_knots(150.0));
@@ -981,7 +1135,7 @@ mod tests {
         let speed = turn_speed(
             Deflection::new(-1.0),
             DeadZone::from_percent(0.0),
-            MaxSpeed::from_percent_per_second(50.0),
+            &axis(50.0),
         );
         let back =
             ReturnStrength::from_percent_per_second(20.0).rate_at(Airspeed::from_knots(150.0));
@@ -1160,6 +1314,34 @@ mod tests {
         assert!(!settings.levers.enabled);
         assert!(close(settings.levers.high_speed.percent_per_second(), 40.0));
         assert_eq!(settings.brought_up_to_date(), settings);
+    }
+
+    #[test]
+    fn settings_from_before_the_speed_at_light_push_load_with_none() {
+        // What 0.5.0 stored for the two axes.
+        let stored = "(roll:(max_speed:80.0,reverse:true),pitch:(max_speed:60.0,reverse:false),\
+                      dead_zone:15.0,layout:1)";
+
+        let settings: Settings = ron::from_str(stored).expect("a 0.5.0 settings file must load");
+
+        assert_eq!(settings.roll.min_speed, MinSpeed::NONE);
+        assert_eq!(settings.pitch.min_speed, MinSpeed::NONE);
+        assert!(close(settings.roll.max_speed.percent_per_second(), 80.0));
+        assert!(close(settings.pitch.max_speed.percent_per_second(), 60.0));
+        assert!(settings.roll.reverse);
+    }
+
+    #[test]
+    fn the_speeds_at_light_push_survive_being_stored_and_loaded() {
+        let mut settings = Settings::default();
+        settings.roll.min_speed = MinSpeed::from_percent_per_second(12.0);
+        settings.pitch.min_speed = MinSpeed::from_percent_per_second(7.0);
+
+        let stored = ron::ser::to_string(&settings).expect("settings must be storable");
+        let loaded: Settings = ron::from_str(&stored).expect("stored settings must load");
+
+        assert!(close(loaded.roll.min_speed.percent_per_second(), 12.0));
+        assert!(close(loaded.pitch.min_speed.percent_per_second(), 7.0));
     }
 
     #[test]

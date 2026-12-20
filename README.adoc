@@ -57,8 +57,12 @@ Camera:: what the camera that follows the mouse is doing, and if it cannot work,
 Trim:: where the sim says the elevator, aileron and rudder trims are, in percent of
   their travel from no trim, as a bar and in words. The program only shows the trims,
   it does not move them. "Not known" means the sim sends no value.
+Speed at light push:: how fast the yoke turns at the lightest push of the stick, right
+  outside the dead zone. At 0 the speed starts from nothing. Raise it to get a useful
+  speed with less pushing. Roll and pitch each have their own.
 Speed at full stick:: how fast the yoke turns with the stick fully pushed.
-  100 % per second takes the yoke from neutral to its stop in one second.
+  100 % per second takes the yoke from neutral to its stop in one second. +
+  Between the two the speed follows a straight line.
 Reverse:: tick it if an axis moves the wrong way.
 Turning now:: a live bar of how fast the yoke really moves, the return included.
 Dead zone:: how much of the stick travel around rest is ignored. Raise it if the
@@ -99,7 +103,7 @@ Hold R1 and the right stick moves the propeller lever instead.
 . Fly from the cockpit view. In other views the right stick is left to the sim.
 
 Speed at light push:: how fast a lever moves at the lightest push, right outside the
-  stick's rest zone. At 0 the speed starts from nothing. Raise it to get a useful
+  stick's dead zone. At 0 the speed starts from nothing. Raise it to get a useful
   speed with less pushing.
 Speed at full stick:: how fast a lever moves with the stick fully pushed. 40 % per
   second takes a lever from one end to the other in 2.5 seconds. +

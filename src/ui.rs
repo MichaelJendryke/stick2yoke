@@ -4,6 +4,7 @@
 //! The window only shows what the loop reports and edits the settings. It does not
 //! move the yoke itself.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,8 @@ use crate::dualsense::Link;
 use crate::levers::{LeverReadings, LeverSettings, LeverSpeed, LeverStatus};
 use crate::look::{LookStatus, MouseLookSettings, Sensitivity};
 use crate::rate::{
-    AxisSettings, DeadZone, MaxSpeed, ReturnStrength, RumbleStrength, Settings, TurnSpeed, Yoke,
+    AxisSettings, DeadZone, MaxSpeed, MinSpeed, ReturnStrength, RumbleStrength, Settings,
+    TurnSpeed, Yoke,
 };
 use crate::simlink::{SimReadings, SimState};
 use crate::trim::{TrimPosition, TrimReadings};
@@ -35,9 +37,8 @@ const YOKE_DOT_RADIUS: f32 = 6.0;
 
 const GOOD: egui::Color32 = egui::Color32::from_rgb(90, 190, 110);
 
-const LEVER_SPEED_HINT: &str = "How fast a lever moves. The lightest push of the stick, \
-right outside its rest zone, moves it at the first speed, the full push at the second. In \
-between the speed follows a straight line.";
+const SPEED_HINT: &str = "The lightest push of the stick, right outside its dead zone, gives \
+the first speed, the full push the second. In between the speed follows a straight line.";
 
 const RETURN_HINT: &str = "How fast the air pushes the yoke back to neutral when the stick is \
 let go. It grows with the square of the airspeed: none standing still, four times as much at \
@@ -340,15 +341,13 @@ fn axis_controls(
 ) {
     ui.strong(title);
     settings_grid(title).show(ui, |ui| {
-        ui.label("Speed at full stick");
-        let mut percent = axis.max_speed.percent_per_second();
-        let slider = egui::Slider::new(&mut percent, MaxSpeed::MIN_PERCENT..=MaxSpeed::MAX_PERCENT)
-            .fixed_decimals(0)
-            .suffix(" % per second");
-        if ui.add(slider).changed() {
-            axis.max_speed = MaxSpeed::from_percent_per_second(percent);
+        let mut light = axis.min_speed.percent_per_second();
+        let mut full = axis.max_speed.percent_per_second();
+        let full_range = MaxSpeed::MIN_PERCENT..=MaxSpeed::MAX_PERCENT;
+        if speed_sliders(ui, &mut light, &mut full, full_range) {
+            axis.min_speed = MinSpeed::from_percent_per_second(light);
+            axis.max_speed = MaxSpeed::from_percent_per_second(full);
         }
-        ui.end_row();
 
         ui.label("Direction");
         ui.checkbox(&mut axis.reverse, "Reverse");
@@ -365,6 +364,41 @@ fn axis_controls(
         });
         ui.end_row();
     });
+}
+
+/// The two speed rows of a yoke axis or of the levers, in percent per second: the speed
+/// at the lightest push and the speed at full stick. Moving one slider past the other
+/// takes the other along, so the first is never above the second. `full_range` is the
+/// range of the speed at full stick. Returns whether a slider was moved.
+fn speed_sliders(
+    ui: &mut egui::Ui,
+    light: &mut f32,
+    full: &mut f32,
+    full_range: RangeInclusive<f32>,
+) -> bool {
+    let mut moved = false;
+
+    ui.label("Speed at light push").on_hover_text(SPEED_HINT);
+    let slider = egui::Slider::new(light, 0.0..=*full_range.end())
+        .fixed_decimals(0)
+        .suffix(" % per second");
+    if ui.add(slider).on_hover_text(SPEED_HINT).changed() {
+        *full = full.max(*light);
+        moved = true;
+    }
+    ui.end_row();
+
+    ui.label("Speed at full stick").on_hover_text(SPEED_HINT);
+    let slider = egui::Slider::new(full, full_range)
+        .fixed_decimals(0)
+        .suffix(" % per second");
+    if ui.add(slider).on_hover_text(SPEED_HINT).changed() {
+        *light = light.min(*full);
+        moved = true;
+    }
+    ui.end_row();
+
+    moved
 }
 
 /// The settings that are not per axis: dead zone, return, autopilot, rumble.
@@ -428,37 +462,13 @@ fn lever_controls(ui: &mut egui::Ui, levers: &mut LeverSettings, reported: Optio
         );
         ui.end_row();
 
-        ui.label("Speed at light push")
-            .on_hover_text(LEVER_SPEED_HINT);
-        let mut low = levers.low_speed.percent_per_second();
-        let slider = egui::Slider::new(&mut low, 0.0..=LeverSpeed::MAX_PERCENT)
-            .fixed_decimals(0)
-            .suffix(" % per second");
-        if ui.add(slider).on_hover_text(LEVER_SPEED_HINT).changed() {
-            levers.low_speed = LeverSpeed::from_percent_per_second(low);
-            // The speed at full stick is never below the one at a light push.
-            if levers.high_speed.percent_per_second() < low {
-                levers.high_speed = levers.low_speed;
-            }
+        let mut light = levers.low_speed.percent_per_second();
+        let mut full = levers.high_speed.percent_per_second();
+        let full_range = LeverSpeed::MIN_FULL_PERCENT..=LeverSpeed::MAX_PERCENT;
+        if speed_sliders(ui, &mut light, &mut full, full_range) {
+            levers.low_speed = LeverSpeed::from_percent_per_second(light);
+            levers.high_speed = LeverSpeed::from_percent_per_second(full);
         }
-        ui.end_row();
-
-        ui.label("Speed at full stick")
-            .on_hover_text(LEVER_SPEED_HINT);
-        let mut high = levers.high_speed.percent_per_second();
-        let slider = egui::Slider::new(
-            &mut high,
-            LeverSpeed::MIN_FULL_PERCENT..=LeverSpeed::MAX_PERCENT,
-        )
-        .fixed_decimals(0)
-        .suffix(" % per second");
-        if ui.add(slider).on_hover_text(LEVER_SPEED_HINT).changed() {
-            levers.high_speed = LeverSpeed::from_percent_per_second(high);
-            if levers.low_speed.percent_per_second() > high {
-                levers.low_speed = levers.high_speed;
-            }
-        }
-        ui.end_row();
 
         ui.label("Power");
         ui.label(lever_percent_text(
