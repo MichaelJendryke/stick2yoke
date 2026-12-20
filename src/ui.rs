@@ -34,6 +34,10 @@ const YOKE_DOT_RADIUS: f32 = 6.0;
 
 const GOOD: egui::Color32 = egui::Color32::from_rgb(90, 190, 110);
 
+const LEVER_SPEED_HINT: &str = "How fast a lever moves. The lightest push of the stick, \
+right outside its rest zone, moves it at the first speed, the full push at the second. In \
+between the speed follows a straight line.";
+
 const RETURN_HINT: &str = "How fast the air pushes the yoke back to neutral when the stick is \
 let go. It grows with the square of the airspeed: none standing still, four times as much at \
 twice the speed. 0 switches it off.";
@@ -377,16 +381,35 @@ fn lever_controls(ui: &mut egui::Ui, levers: &mut LeverSettings, reported: Optio
         );
         ui.end_row();
 
-        ui.label("Speed at full stick");
-        let mut percent = levers.speed.percent_per_second();
+        ui.label("Speed at light push")
+            .on_hover_text(LEVER_SPEED_HINT);
+        let mut low = levers.low_speed.percent_per_second();
+        let slider = egui::Slider::new(&mut low, 0.0..=LeverSpeed::MAX_PERCENT)
+            .fixed_decimals(0)
+            .suffix(" % per second");
+        if ui.add(slider).on_hover_text(LEVER_SPEED_HINT).changed() {
+            levers.low_speed = LeverSpeed::from_percent_per_second(low);
+            // The speed at full stick is never below the one at a light push.
+            if levers.high_speed.percent_per_second() < low {
+                levers.high_speed = levers.low_speed;
+            }
+        }
+        ui.end_row();
+
+        ui.label("Speed at full stick")
+            .on_hover_text(LEVER_SPEED_HINT);
+        let mut high = levers.high_speed.percent_per_second();
         let slider = egui::Slider::new(
-            &mut percent,
-            LeverSpeed::MIN_PERCENT..=LeverSpeed::MAX_PERCENT,
+            &mut high,
+            LeverSpeed::MIN_FULL_PERCENT..=LeverSpeed::MAX_PERCENT,
         )
         .fixed_decimals(0)
         .suffix(" % per second");
-        if ui.add(slider).changed() {
-            levers.speed = LeverSpeed::from_percent_per_second(percent);
+        if ui.add(slider).on_hover_text(LEVER_SPEED_HINT).changed() {
+            levers.high_speed = LeverSpeed::from_percent_per_second(high);
+            if levers.low_speed.percent_per_second() > high {
+                levers.low_speed = levers.high_speed;
+            }
         }
         ui.end_row();
 

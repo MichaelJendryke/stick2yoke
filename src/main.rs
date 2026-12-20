@@ -30,7 +30,7 @@ fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(ui::APP_NAME)
-            .with_inner_size([520.0, 860.0])
+            .with_inner_size([520.0, 884.0])
             .with_min_inner_size([500.0, 480.0]),
         ..Default::default()
     };

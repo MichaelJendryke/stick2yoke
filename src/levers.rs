@@ -5,6 +5,9 @@
 //! let go. The right stick alone moves the power lever. With R1 held it moves the
 //! propeller lever.
 //!
+//! Two speeds are set: one for the lightest push, right outside the stick's rest zone,
+//! and one for the full push. In between the speed follows a straight line.
+//!
 //! The lever positions are read from the sim. While the stick rests, a lever is where
 //! the sim says it is, so changes made in the sim itself are taken over, and a push
 //! carries on from there.
@@ -57,11 +60,11 @@ impl LeverPosition {
         self.0 * 100.0
     }
 
-    /// The position after `elapsed` with the stick pushed by `push` (-1.0 fully back
-    /// to 1.0 fully forward), limited to the ends of the travel.
+    /// The position after moving at `rate` for `elapsed`, limited to the ends of the
+    /// travel.
     #[must_use]
-    pub fn moved(self, push: f32, speed: LeverSpeed, elapsed: Duration) -> Self {
-        Self((self.0 + push * speed.0 * elapsed.as_secs_f32()).clamp(0.0, 1.0))
+    pub fn moved(self, rate: LeverRate, elapsed: Duration) -> Self {
+        Self((self.0 + rate.0 * elapsed.as_secs_f32()).clamp(0.0, 1.0))
     }
 
     pub fn sim_value(self) -> SimLeverValue {
@@ -70,22 +73,44 @@ impl LeverPosition {
     }
 }
 
-/// How fast a lever moves at full stick, as a share of its travel per second. Stored
-/// in settings as percent per second.
+/// How fast a lever moves right now, signed: forward is positive. A share of its
+/// travel per second.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LeverRate(f32);
+
+impl LeverRate {
+    pub const STOPPED: Self = Self(0.0);
+
+    pub fn percent_per_second(self) -> f32 {
+        self.0 * 100.0
+    }
+
+    /// Whether the lever is being pulled back.
+    fn is_backward(self) -> bool {
+        self.0 < 0.0
+    }
+}
+
+/// A speed setting of the levers, as a share of their travel per second. Stored in
+/// settings as percent per second.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(from = "f32", into = "f32")]
 pub struct LeverSpeed(f32);
 
 impl LeverSpeed {
-    pub const MIN_PERCENT: f32 = 5.0;
     pub const MAX_PERCENT: f32 = 100.0;
+    /// The speed at full stick cannot be set below this, or the levers would not move.
+    pub const MIN_FULL_PERCENT: f32 = 5.0;
+    /// Start value of the speed at full stick.
     pub const DEFAULT_PERCENT: f32 = 40.0;
+    /// Start value of the speed at the lightest push: the speed starts from nothing.
+    pub const NONE: Self = Self(0.0);
 
     pub fn from_percent_per_second(percent: f32) -> Self {
         if percent.is_nan() {
             return Self::default();
         }
-        Self(percent.clamp(Self::MIN_PERCENT, Self::MAX_PERCENT) / 100.0)
+        Self(percent.clamp(0.0, Self::MAX_PERCENT) / 100.0)
     }
 
     pub fn percent_per_second(self) -> f32 {
@@ -111,14 +136,46 @@ impl From<LeverSpeed> for f32 {
     }
 }
 
-/// Settings of the lever part. Both fields are plain validated values, so they are public.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+/// Settings of the lever part, the same for both levers. All fields are plain
+/// validated values, so they are public.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LeverSettings {
     /// The right stick moves the levers. Starts off.
     pub enabled: bool,
-    /// One speed for both levers.
-    pub speed: LeverSpeed,
+    /// The speed at the lightest push, right outside the stick's rest zone.
+    pub low_speed: LeverSpeed,
+    /// The speed at full stick. Before 0.4.1 this was the only speed, called `speed`.
+    #[serde(alias = "speed")]
+    pub high_speed: LeverSpeed,
+}
+
+impl Default for LeverSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            low_speed: LeverSpeed::NONE,
+            high_speed: LeverSpeed::default(),
+        }
+    }
+}
+
+impl LeverSettings {
+    /// How fast a lever moves for a push of the stick. `push` is the deflection
+    /// outside the rest zone, -1.0 fully back to 1.0 fully forward.
+    ///
+    /// At rest the lever does not move. The lightest push moves it at the low speed,
+    /// the full push at the high speed, and in between the speed follows a straight
+    /// line. A low speed set above the high one counts as the high one.
+    pub fn rate_at(&self, push: f32) -> LeverRate {
+        if push == 0.0 || push.is_nan() {
+            return LeverRate::STOPPED;
+        }
+        let size = push.abs().min(1.0);
+        let high = self.high_speed.0;
+        let low = self.low_speed.0.min(high);
+        LeverRate(push.signum() * (low + (high - low) * size))
+    }
 }
 
 /// What the controller says for the levers.
@@ -231,11 +288,10 @@ impl Track {
         self.last_sent = None;
     }
 
-    /// The stick moves this lever. Returns the value to send, if it changed.
+    /// The stick moves this lever at `rate`. Returns the value to send, if it changed.
     fn push(
         &mut self,
-        push: f32,
-        speed: LeverSpeed,
+        rate: LeverRate,
         elapsed: Duration,
         reported_percent: f32,
     ) -> Option<SimLeverValue> {
@@ -243,13 +299,13 @@ impl Track {
         // Below zero the power lever is in its reverse range, which belongs to
         // whatever the pilot uses for reverse. Pulling back is left alone there;
         // pushing forward brings the lever out.
-        if reported_percent < 0.0 && push < 0.0 {
+        if reported_percent < 0.0 && rate.is_backward() {
             return None;
         }
         let start = self
             .position
             .unwrap_or_else(|| LeverPosition::from_percent(reported_percent));
-        let position = start.moved(push, speed, elapsed.min(MAX_STEP));
+        let position = start.moved(rate, elapsed.min(MAX_STEP));
         self.position = Some(position);
 
         let value = position.sim_value();
@@ -305,8 +361,7 @@ impl Levers {
                 continue;
             }
             let to_send = track.push(
-                push,
-                settings.levers.speed,
+                settings.levers.rate_at(push),
                 elapsed,
                 reported.percent(lever),
             );
@@ -437,7 +492,8 @@ mod tests {
         fn new(power: f32, propeller: f32) -> Self {
             let mut settings = Settings::plain(50.0);
             settings.levers.enabled = true;
-            settings.levers.speed = LeverSpeed::from_percent_per_second(40.0);
+            settings.levers.low_speed = LeverSpeed::NONE;
+            settings.levers.high_speed = LeverSpeed::from_percent_per_second(40.0);
             Self {
                 levers: Levers::default(),
                 sim: FakeSim::with_levers(power, propeller),
@@ -471,8 +527,8 @@ mod tests {
         assert_eq!(LeverPosition::from_percent(-20.0).percent(), 0.0);
         assert_eq!(LeverPosition::from_percent(f32::NAN).percent(), 0.0);
         assert_eq!(
-            LeverSpeed::from_percent_per_second(1.0).percent_per_second(),
-            5.0
+            LeverSpeed::from_percent_per_second(-3.0).percent_per_second(),
+            0.0
         );
         assert_eq!(
             LeverSpeed::from_percent_per_second(900.0).percent_per_second(),
@@ -483,6 +539,74 @@ mod tests {
             LeverSpeed::default()
         );
         assert!(close(LeverSpeed::default().percent_per_second(), 40.0));
+        assert_eq!(LeverSpeed::NONE.percent_per_second(), 0.0);
+    }
+
+    /// Lever speeds for tests: `low` at the lightest push, `high` at full stick.
+    fn speeds(low: f32, high: f32) -> LeverSettings {
+        LeverSettings {
+            enabled: true,
+            low_speed: LeverSpeed::from_percent_per_second(low),
+            high_speed: LeverSpeed::from_percent_per_second(high),
+        }
+    }
+
+    #[test]
+    fn the_start_values_keep_the_speed_starting_from_nothing() {
+        let settings = LeverSettings::default();
+
+        assert!(!settings.enabled);
+        assert_eq!(settings.low_speed, LeverSpeed::NONE);
+        assert!(close(settings.high_speed.percent_per_second(), 40.0));
+        assert!(close(settings.rate_at(0.5).percent_per_second(), 20.0));
+    }
+
+    #[test]
+    fn at_rest_a_lever_does_not_move_whatever_the_low_speed() {
+        let settings = speeds(15.0, 40.0);
+
+        assert_eq!(settings.rate_at(0.0), LeverRate::STOPPED);
+        assert_eq!(settings.rate_at(f32::NAN), LeverRate::STOPPED);
+    }
+
+    #[test]
+    fn the_lightest_push_moves_at_the_low_speed_and_the_full_push_at_the_high_speed() {
+        let settings = speeds(10.0, 40.0);
+
+        assert!(close(settings.rate_at(0.001).percent_per_second(), 10.03));
+        assert!(close(settings.rate_at(1.0).percent_per_second(), 40.0));
+        assert!(close(settings.rate_at(-0.001).percent_per_second(), -10.03));
+        assert!(close(settings.rate_at(-1.0).percent_per_second(), -40.0));
+    }
+
+    #[test]
+    fn between_the_two_speeds_the_speed_follows_a_straight_line() {
+        let settings = speeds(10.0, 40.0);
+
+        assert!(close(settings.rate_at(0.5).percent_per_second(), 25.0));
+        assert!(close(settings.rate_at(0.25).percent_per_second(), 17.5));
+        assert!(close(settings.rate_at(-0.75).percent_per_second(), -32.5));
+        // Equal steps of the stick give equal steps of the speed.
+        let step =
+            settings.rate_at(0.4).percent_per_second() - settings.rate_at(0.2).percent_per_second();
+        let next =
+            settings.rate_at(0.6).percent_per_second() - settings.rate_at(0.4).percent_per_second();
+        assert!(close(step, next));
+    }
+
+    #[test]
+    fn a_low_speed_above_the_high_one_counts_as_the_high_one() {
+        let settings = speeds(60.0, 40.0);
+
+        assert!(close(settings.rate_at(0.001).percent_per_second(), 40.0));
+        assert!(close(settings.rate_at(1.0).percent_per_second(), 40.0));
+    }
+
+    #[test]
+    fn a_push_beyond_full_counts_as_full() {
+        let settings = speeds(10.0, 40.0);
+
+        assert!(close(settings.rate_at(3.0).percent_per_second(), 40.0));
     }
 
     #[test]
@@ -493,14 +617,14 @@ mod tests {
     }
 
     #[test]
-    fn a_lever_moves_at_the_set_speed_and_stops_at_its_ends() {
-        let speed = LeverSpeed::from_percent_per_second(40.0);
+    fn a_lever_moves_at_its_rate_and_stops_at_its_ends() {
+        let settings = speeds(0.0, 40.0);
         let start = LeverPosition::from_percent(50.0);
 
-        let forward = start.moved(1.0, speed, Duration::from_millis(500));
-        let back = start.moved(-0.5, speed, Duration::from_millis(500));
-        let end = start.moved(1.0, speed, Duration::from_secs(10));
-        let other_end = start.moved(-1.0, speed, Duration::from_secs(10));
+        let forward = start.moved(settings.rate_at(1.0), Duration::from_millis(500));
+        let back = start.moved(settings.rate_at(-0.5), Duration::from_millis(500));
+        let end = start.moved(settings.rate_at(1.0), Duration::from_secs(10));
+        let other_end = start.moved(settings.rate_at(-1.0), Duration::from_secs(10));
 
         assert!(close(forward.percent(), 70.0));
         assert!(close(back.percent(), 40.0));
@@ -560,6 +684,33 @@ mod tests {
         let full_way = 50.0 - full.sim.power();
         assert!(small_way > 3.0 && small_way < 5.0);
         assert!(close(full_way, 20.0));
+    }
+
+    #[test]
+    fn with_a_low_speed_set_the_lightest_push_already_moves_the_lever_at_it() {
+        let mut bench = Bench::new(50.0, 100.0);
+        bench.settings.dead_zone = DeadZone::from_percent(10.0);
+        bench.settings.levers.low_speed = LeverSpeed::from_percent_per_second(10.0);
+        bench.settle();
+
+        // Just outside the rest zone, for one second.
+        bench.run(100, 0.11, false);
+
+        let way = bench.sim.power() - 50.0;
+        assert!(way > 10.0 && way < 10.6);
+    }
+
+    #[test]
+    fn with_a_low_speed_set_the_rest_zone_still_holds_the_lever() {
+        let mut bench = Bench::new(50.0, 100.0);
+        bench.settings.dead_zone = DeadZone::from_percent(10.0);
+        bench.settings.levers.low_speed = LeverSpeed::from_percent_per_second(10.0);
+        bench.settle();
+
+        bench.run(100, 0.09, false);
+
+        assert!(bench.sim.sent.is_empty());
+        assert_eq!(bench.sim.power(), 50.0);
     }
 
     #[test]

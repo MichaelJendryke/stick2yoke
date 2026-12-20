@@ -1158,8 +1158,34 @@ mod tests {
 
         assert_eq!(settings.layout, Settings::LAYOUT);
         assert!(!settings.levers.enabled);
-        assert!(close(settings.levers.speed.percent_per_second(), 40.0));
+        assert!(close(settings.levers.high_speed.percent_per_second(), 40.0));
         assert_eq!(settings.brought_up_to_date(), settings);
+    }
+
+    #[test]
+    fn the_single_lever_speed_of_0_4_0_becomes_the_speed_at_full_stick() {
+        // What 0.4.0 stored for the levers: one speed, called `speed`.
+        let stored = "(dead_zone:10.0,levers:(enabled:true,speed:65.0),layout:1)";
+
+        let settings: Settings = ron::from_str(stored).expect("a 0.4.0 settings file must load");
+
+        assert!(settings.levers.enabled);
+        assert!(close(settings.levers.high_speed.percent_per_second(), 65.0));
+        // The speed at the lightest push is new and starts from nothing, as before.
+        assert!(close(settings.levers.low_speed.percent_per_second(), 0.0));
+    }
+
+    #[test]
+    fn both_lever_speeds_survive_being_stored_and_loaded() {
+        let mut settings = Settings::default();
+        settings.levers.enabled = true;
+        settings.levers.low_speed = crate::levers::LeverSpeed::from_percent_per_second(8.0);
+        settings.levers.high_speed = crate::levers::LeverSpeed::from_percent_per_second(55.0);
+
+        let stored = ron::ser::to_string(&settings).expect("settings must be storable");
+        let loaded: Settings = ron::from_str(&stored).expect("stored settings must load");
+
+        assert_eq!(loaded.levers, settings.levers);
     }
 
     #[test]

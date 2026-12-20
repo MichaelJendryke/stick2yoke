@@ -94,8 +94,12 @@ Hold R1 and the right stick moves the propeller lever instead.
 . Tick "Moves the power lever, with R1 the propeller lever".
 . Fly from the cockpit view. In other views the right stick is left to the sim.
 
-Speed at full stick:: how fast a lever moves with the stick fully pushed, for both
-  levers. 40 % per second takes a lever from one end to the other in 2.5 seconds.
+Speed at light push:: how fast a lever moves at the lightest push, right outside the
+  stick's rest zone. At 0 the speed starts from nothing. Raise it to get a useful
+  speed with less pushing.
+Speed at full stick:: how fast a lever moves with the stick fully pushed. 40 % per
+  second takes a lever from one end to the other in 2.5 seconds. +
+  Between the two the speed follows a straight line. Both apply to both levers.
 Power, Propeller:: where the sim says the levers are.
 
 The program reads the lever positions from the sim. While the stick rests, a lever
